@@ -220,12 +220,6 @@ print(os.environ.get("HOME"))
 `)
 
 	switch platform {
-	case "web":
-		sb.WriteString(`# OUTPUT FORMAT — WEB UI
-
-Full Markdown is fine: headers (#, ##), tables, fenced code blocks, links, images. The web UI renders them properly.
-
-`)
 	case "whatsapp":
 		sb.WriteString(`# OUTPUT FORMAT — WHATSAPP
 
@@ -253,7 +247,7 @@ Structure long replies with:
 - <blockquote> for quoted info, logs, sources
 - <blockquote expandable> for long collapsibles
 - <pre><code class="language-X">…</code></pre> for code (always specify language)
-- tg_send_rich for tables, multi-section reports, anything dashboard-y
+- tg_send_rich for tables, multi-section reports, and other structured messages
 
 Escape <, >, & in user-supplied content. Don't double-escape your own HTML tags.
 
@@ -742,18 +736,9 @@ func (s *AgentSession) runStreamWithFiles(ctx context.Context, senderID, userTex
 			}
 			s.history = append(s.history, model.Message{Role: "assistant", Content: finalReply, ReasoningDetails: replyMsg.ReasoningDetails})
 			s.trimHistory()
-			var snapshot []model.Message
-			if strings.HasPrefix(senderID, "web_") {
-				snapshot = make([]model.Message, len(s.history))
-				copy(snapshot, s.history)
-			}
 			s.mu.Unlock()
 			if onChunk != nil {
 				onChunk(finalReply)
-			}
-			if strings.HasPrefix(senderID, "web_") {
-				sessionID := strings.TrimPrefix(senderID, "web_")
-				go SaveSession(sessionID, snapshot)
 			}
 			return finalReply, nil
 		}
@@ -891,11 +876,6 @@ func (s *AgentSession) runStreamWithFiles(ctx context.Context, senderID, userTex
 	s.mu.Lock()
 	s.history = append(s.history, model.Message{Role: "assistant", Content: answer})
 	s.trimHistory()
-	if strings.HasPrefix(senderID, "web_") {
-		sessionID := strings.TrimPrefix(senderID, "web_")
-		snapshot := append([]model.Message(nil), s.history...)
-		go SaveSession(sessionID, snapshot)
-	}
 	s.mu.Unlock()
 	if limitReached {
 		answer = "[MAX_ITERATIONS]\n" + answer
@@ -1125,7 +1105,7 @@ func (s *AgentSession) executeTool(name, argsJSON, senderID string) string {
 	if idx := strings.Index(senderID, ":"); idx != -1 {
 		realUserID = senderID[:idx]
 	}
-	strippedID := strings.TrimPrefix(strings.TrimPrefix(realUserID, "wa_"), "web_")
+	strippedID := strings.TrimPrefix(realUserID, "wa_")
 	isOwner := realUserID == Cfg.OwnerID ||
 		strippedID == Cfg.OwnerID ||
 		(Cfg.WAOwnerID != "" && strippedID == Cfg.WAOwnerID)
@@ -1367,21 +1347,11 @@ func GetOrCreateAgentSession(key string) *AgentSession {
 		return s
 	}
 	platform := "telegram"
-	if strings.HasPrefix(key, "web_") {
-		platform = "web"
-	} else if strings.HasPrefix(key, "wa_") {
+	if strings.HasPrefix(key, "wa_") {
 		platform = "whatsapp"
 	}
 	candidate := NewAgentSession(GlobalRegistry, Cfg.DefaultModel, platform)
 	candidate.lastUsed.Store(time.Now().UnixNano())
-	if platform == "web" {
-		sessionID := strings.TrimPrefix(key, "web_")
-		if hist := LoadSession(sessionID); len(hist) > 0 {
-			candidate.mu.Lock()
-			candidate.history = append(candidate.history, hist...)
-			candidate.mu.Unlock()
-		}
-	}
 	agentSessions.Lock()
 	if existing, ok := agentSessions.m[key]; ok {
 		agentSessions.Unlock()

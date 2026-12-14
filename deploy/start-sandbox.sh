@@ -12,7 +12,7 @@ if ! docker info --format '{{json .SecurityOptions}}' | grep -q 'name=rootless';
   exit 1
 fi
 if [ ! -f .env.sandbox ]; then
-  echo 'Create deploy/.env.sandbox from the example and set a private web login code.' >&2
+  echo 'Create deploy/.env.sandbox from the example and fill in your bot settings.' >&2
   exit 1
 fi
 docker compose -f compose.sandbox.yaml config --quiet

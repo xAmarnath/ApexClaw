@@ -45,8 +45,6 @@ var sharedFields = []fieldDef{
 	{key: "DEFAULT_MODEL", label: "Default AI Model", placeholder: "GLM-4.7"},
 	{key: "MAX_ITERATIONS", label: "Max Agent Iterations", placeholder: "10", numericOnly: true},
 	{key: "DNS", label: "Custom DNS Server", placeholder: "1.1.1.1 (optional)"},
-	{key: "EMAIL_ADDRESS", label: "Gmail Address", placeholder: "your.email@gmail.com"},
-	{key: "EMAIL_PASSWORD", label: "Gmail App Password", placeholder: "16-character app password", secret: true},
 }
 
 var allInterfaces = []interfaceDef{
@@ -55,10 +53,10 @@ var allInterfaces = []interfaceDef{
 		label: "Telegram Bot",
 		emoji: "✈️",
 		fields: []fieldDef{
-			{key: "TELEGRAM_API_ID", label: "Telegram API ID", placeholder: "123456789", numericOnly: true},
-			{key: "TELEGRAM_API_HASH", label: "Telegram API Hash", placeholder: "abcdef123456...", secret: true},
-			{key: "TELEGRAM_BOT_TOKEN", label: "Telegram Bot Token", placeholder: "123456:ABC-DEF...", secret: true},
-			{key: "OWNER_ID", label: "Owner Telegram Chat ID", placeholder: "123456789", numericOnly: true},
+			{key: "TELEGRAM_API_ID", required: true, label: "Telegram API ID", placeholder: "123456789", numericOnly: true},
+			{key: "TELEGRAM_API_HASH", required: true, label: "Telegram API Hash", placeholder: "abcdef123456...", secret: true},
+			{key: "TELEGRAM_BOT_TOKEN", required: true, label: "Telegram Bot Token", placeholder: "123456:ABC-DEF...", secret: true},
+			{key: "OWNER_ID", required: true, label: "Owner Telegram Chat ID", placeholder: "123456789", numericOnly: true},
 		},
 	},
 	{
@@ -66,16 +64,7 @@ var allInterfaces = []interfaceDef{
 		label: "WhatsApp Bot",
 		emoji: "📱",
 		fields: []fieldDef{
-			{key: "WA_OWNER_ID", label: "Your WhatsApp Number (intl format)", placeholder: "919876543210"},
-		},
-	},
-	{
-		id:    "web",
-		label: "Web UI",
-		emoji: "🌐",
-		fields: []fieldDef{
-			{key: "WEB_PORT", label: "Web Server Port", placeholder: ":8080"},
-			{key: "WEB_LOGIN_CODE", label: "Web Login Code (6 digits)", placeholder: "123456", secret: true},
+			{key: "WA_OWNER_ID", required: true, label: "Your WhatsApp Number (intl format)", placeholder: "919876543210"},
 		},
 	},
 	{
@@ -183,9 +172,6 @@ func (m *SelectorModel) View() string {
 
 		s.WriteString(fmt.Sprintf("%s%s %s\n", cursor, checkbox, label))
 	}
-
-	s.WriteString("\n")
-	s.WriteString(helpStyle.Render("Web UI is always available regardless of selection."))
 
 	return s.String()
 }
@@ -423,19 +409,6 @@ func InteractiveSetup() error {
 			break
 		}
 	}
-	// Also skip if Telegram fully set (legacy check)
-	tgKeys := []string{"TELEGRAM_API_ID", "TELEGRAM_API_HASH", "TELEGRAM_BOT_TOKEN", "OWNER_ID"}
-	tgOk := true
-	for _, k := range tgKeys {
-		if os.Getenv(k) == "" {
-			tgOk = false
-			break
-		}
-	}
-	if tgOk {
-		configured = true
-	}
-
 	if configured {
 		return nil
 	}

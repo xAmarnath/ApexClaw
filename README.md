@@ -6,9 +6,22 @@
   <img src="https://img.shields.io/github/license/xAmarnath/ApexClaw?style=flat-square" alt="License">
 </p>
 
-ApexClaw is a self-hosted AI assistant for Telegram and the web. It can work with files, browse the web, run commands, schedule tasks, and remember facts and preferences across conversations. WhatsApp is available as an optional integration.
+ApexClaw is a self-hosted AI assistant for Telegram. It can work with files, browse the web, run commands, schedule tasks, and remember facts and preferences across conversations. WhatsApp is available as an optional integration.
 
 ## Quick start
+
+### Installer for Linux and macOS
+
+With Git, Go 1.25 or later, and a C compiler installed, run the source installer. It installs the binary to `/usr/local/bin` or `~/.local/bin`.
+
+```sh
+curl -fsSLo install.sh https://raw.githubusercontent.com/xAmarnath/ApexClaw/master/install.sh
+sh install.sh
+```
+
+Run `apexclaw` from the directory where you want to keep your settings and follow the terminal setup prompts. To update an installed binary, rerun the installer.
+
+### Manual build
 
 Build from source with Go 1.25 or later. Use a C compiler and enable CGO for SQLite features, including Telegram ingress storage and WhatsApp sessions.
 
@@ -16,15 +29,14 @@ Build from source with Go 1.25 or later. Use a C compiler and enable CGO for SQL
 git clone https://github.com/xAmarnath/ApexClaw.git
 cd ApexClaw
 cp .env.example .env
-go build -o apexclaw .
-./apexclaw
+CGO_ENABLED=1 go build -o apexclaw .
 ```
 
-Before starting the app, set a private `WEB_LOGIN_CODE` in `.env`. To keep the dashboard local, set `WEB_PORT=127.0.0.1:8080`, then open [http://127.0.0.1:8080](http://127.0.0.1:8080). Keep credentials and session files on your machine.
+Fill in your Telegram settings below, then start ApexClaw with `./apexclaw`. Keep credentials and session files on your machine.
 
 ### Model providers
 
-ApexClaw supports Z.ai, NVIDIA, OpenRouter, Groq, and CodeBuddy. Choose the provider and model in the web dashboard or with Telegram’s `/settings` command. Use the provider’s credential settings or the variables in [`.env.example`](.env.example). For CodeBuddy, open `/codebuddy` on your dashboard to sign in with your browser.
+ApexClaw supports Z.ai, NVIDIA, OpenRouter, Groq, and CodeBuddy. Choose the provider and model with Telegram’s `/settings` command. Use the provider’s credential settings or the variables in [`.env.example`](.env.example). For CodeBuddy, run `./apexclaw --codebuddy-login` and open [http://127.0.0.1:8788/codebuddy](http://127.0.0.1:8788/codebuddy) to sign in. Then stop the sign-in process and start ApexClaw normally.
 
 ### Telegram
 
@@ -34,7 +46,7 @@ ApexClaw supports Z.ai, NVIDIA, OpenRouter, Groq, and CodeBuddy. Choose the prov
 | `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` | Create a Telegram API application at [my.telegram.org](https://my.telegram.org). |
 | `OWNER_ID` | Use your numeric Telegram user ID. |
 
-For dashboard-only use, leave `TELEGRAM_BOT_TOKEN` empty. To transcribe Telegram voice notes, install `ffmpeg` and set `GOOGLE_SPEECH_API_KEY` in `.env`.
+To transcribe Telegram voice notes, install `ffmpeg` and set `GOOGLE_SPEECH_API_KEY` in `.env`.
 
 ### WhatsApp
 
@@ -42,7 +54,7 @@ Set `WA_OWNER_ID` in `.env`, start ApexClaw, and scan the QR code displayed in t
 
 ### Docker sandbox
 
-The [sandbox Compose configuration](deploy/compose.sandbox.yaml) binds the dashboard to `127.0.0.1:18080`. On a Linux host with rootless Docker and Docker Compose, copy [`deploy/.env.sandbox.example`](deploy/.env.sandbox.example) to `deploy/.env.sandbox`, set a private login code and a random JWT secret, then run `sh deploy/start-sandbox.sh` as your unprivileged Docker user.
+To run the [sandbox Compose configuration](deploy/compose.sandbox.yaml), use a Linux host with rootless Docker and Docker Compose. Copy [`deploy/.env.sandbox.example`](deploy/.env.sandbox.example) to `deploy/.env.sandbox`, fill in your bot settings, then run `sh deploy/start-sandbox.sh` as your unprivileged Docker user.
 
 ## Built-in tools
 
@@ -66,7 +78,7 @@ The registry in [`tools/tools.go`](tools/tools.go) defines the tool list. Some t
 
 ## Contributing
 
-To add a built-in tool, define a `ToolDef` in the `tools` package and add it to the list in [`tools/tools.go`](tools/tools.go). Run `go test ./...` and `node --test frontend/stream.test.js` before opening a pull request.
+To add a built-in tool, define a `ToolDef` in the `tools` package and add it to the list in [`tools/tools.go`](tools/tools.go). Run `go test ./...` before opening a pull request.
 
 Report bugs and request features through [GitHub Issues](https://github.com/xAmarnath/ApexClaw/issues). For questions, contact [@roseloverx](https://t.me/roseloverx) on Telegram.
 

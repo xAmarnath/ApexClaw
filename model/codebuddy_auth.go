@@ -70,7 +70,7 @@ func (s *codeBuddyStore) load() (codeBuddyAccount, error) {
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return a, fmt.Errorf("CODEBUDDY: sign in at /codebuddy first")
+		return a, fmt.Errorf("CODEBUDDY: run apexclaw --codebuddy-login first")
 	}
 	err = json.Unmarshal(data, &a)
 	if err != nil || a.Access == "" || a.UID == "" {

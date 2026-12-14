@@ -61,7 +61,7 @@ func (b *TelegramBot) mentionedCommand(text string) (func(*telegram.NewMessage) 
 		"start": b.handleStart, "reset": b.handleReset, "status": b.handleStatus,
 		"tasks": b.handleTasks, "tools": b.handleTools, "addsudo": b.handleAddSudo,
 		"rmsudo": b.handleRmSudo, "listsudo": b.handleListSudo,
-		"webcode": b.handleWebCode, "settings": b.handleSettings,
+		"settings": b.handleSettings,
 		"parallel": b.handleParallel, "queue": b.handleQueue, "clearqueue": b.handleClearQueue, "skills": b.handleSkills,
 	}
 	command := "/" + strings.ToLower(name) + text[len(parts[0]):]

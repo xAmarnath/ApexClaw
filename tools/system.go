@@ -199,17 +199,7 @@ var UpdateClaw = &ToolDef{
 
 			sb.WriteString("\nUpdate successful! Use restart_claw to reload.")
 		} else {
-			sb.WriteString("Not a git repository. Attempting binary update via curl one-liner...\n")
-			cmdUpdate := exec.Command("sh", "-c", "curl -fsSL https://claw.gogram.fun | bash")
-			if runtime.GOOS == "windows" {
-				cmdUpdate = exec.Command("cmd", "/C", "curl -fsSL https://claw.gogram.fun | bash")
-			}
-			out, err := cmdUpdate.CombinedOutput()
-			sb.WriteString("Result:\n" + strings.TrimSpace(string(out)) + "\n")
-			if err != nil {
-				return sb.String() + "\nUpdate failed."
-			}
-			sb.WriteString("\nBinary updated! Use restart_claw to reload.")
+			return "Update using the installer or rebuild your container from https://github.com/xAmarnath/ApexClaw#quick-start."
 		}
 
 		return sb.String()

@@ -2,8 +2,6 @@ package core
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"log"
 	"net"
 	"os"
@@ -13,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"apexclaw/model"
 	"apexclaw/setup"
 
 	"github.com/fsnotify/fsnotify"
@@ -32,11 +29,6 @@ type Config struct {
 
 	WAOwnerID string
 
-	WebPort       string
-	WebLoginCode  string
-	WebJWTSecret  string
-	WebFirstLogin bool
-
 	DNS string
 }
 
@@ -51,10 +43,6 @@ var Cfg = Config{
 	SudoIDs:          []string{},
 	MaxIterations:    defaultMaxIterations,
 	WAOwnerID:        "",
-	WebPort:          ":8080",
-	WebLoginCode:     "123456",
-	WebJWTSecret:     "",
-	WebFirstLogin:    true,
 }
 
 func init() {
@@ -66,8 +54,10 @@ func init() {
 		Log.Infof(".env file not found")
 	}
 
-	if err := setup.InteractiveSetup(); err != nil {
-		Log.Warnf("%v", err)
+	if len(os.Args) < 2 || os.Args[1] != "--codebuddy-login" {
+		if err := setup.InteractiveSetup(); err != nil {
+			Log.Warnf("%v", err)
+		}
 	}
 	if err := godotenv.Load(); err != nil {
 		Log.Warnf("Error reloading .env: %v", err)
@@ -94,38 +84,11 @@ func init() {
 		Cfg.DefaultModel = model
 	}
 
-	if port := os.Getenv("WEB_PORT"); port != "" {
-		Cfg.WebPort = port
-	}
-
-	if code := os.Getenv("WEB_LOGIN_CODE"); code != "" {
-		Cfg.WebLoginCode = code
-	}
-	if secret := os.Getenv("WEB_JWT_SECRET"); secret != "" {
-		Cfg.WebJWTSecret = secret
-	} else {
-		Cfg.WebJWTSecret = generateJWTSecret()
-		envMap, _ := godotenv.Read()
-		if envMap == nil {
-			envMap = make(map[string]string)
-		}
-		envMap["WEB_JWT_SECRET"] = Cfg.WebJWTSecret
-		godotenv.Write(envMap, ".env")
-		Log.Infof("Generated new JWT secret")
-	}
-
-	Cfg.WebFirstLogin = true
-	if firstLogin := os.Getenv("WEB_FIRST_LOGIN"); firstLogin == "false" {
-		Cfg.WebFirstLogin = false
-	}
-
 	if dns := os.Getenv("DNS"); dns != "" {
 		Cfg.DNS = dns
 		UpdateDNSResolver()
 		log.Printf("[DNS] Using custom DNS: %s", Cfg.DNS)
 	}
-
-	log.Printf("[Web] Default login code: %s (WEB_FIRST_LOGIN=%v)", Cfg.WebLoginCode, Cfg.WebFirstLogin)
 }
 
 func IsSudo(userID string) bool {
@@ -135,54 +98,9 @@ func IsSudo(userID string) bool {
 	return slices.Contains(Cfg.SudoIDs, userID)
 }
 
-func generateJWTSecret() string {
-	b := make([]byte, 64)
-	if _, err := rand.Read(b); err != nil {
-		log.Fatalf("[AUTH] Failed to generate JWT secret: %v", err)
-	}
-	return base64.StdEncoding.EncodeToString(b)
-}
+var lastReloadTime time.Time
 
-type PersistedSession struct {
-	SessionID string          `json:"session_id"`
-	SavedAt   time.Time       `json:"saved_at"`
-	History   []model.Message `json:"history"`
-}
-
-var (
-	sessionStoreDir   = "sessions"
-	lastReloadTime    time.Time
-	reloadDebounceDur = 500 * time.Millisecond
-	BroadcastReloadFn func()
-	sessionStoreMu    sync.RWMutex
-	savedSessions     = make(map[string]*PersistedSession)
-)
-
-func SaveSession(sessionID string, history []model.Message) error {
-	if len(history) <= 1 {
-		return nil
-	}
-	os.MkdirAll(sessionStoreDir, 0755)
-	ps := &PersistedSession{
-		SessionID: sessionID,
-		SavedAt:   time.Now(),
-		History:   history,
-	}
-	sessionStoreMu.Lock()
-	savedSessions[sessionID] = ps
-	sessionStoreMu.Unlock()
-	return nil
-}
-
-func LoadSession(sessionID string) []model.Message {
-	sessionStoreMu.RLock()
-	ps, ok := savedSessions[sessionID]
-	sessionStoreMu.RUnlock()
-	if !ok || len(ps.History) == 0 {
-		return nil
-	}
-	return ps.History
-}
+const reloadDebounceDur = 500 * time.Millisecond
 
 func reloadSafeConfig() {
 	envMap, err := godotenv.Read()
@@ -198,12 +116,6 @@ func reloadSafeConfig() {
 	if model, ok := envMap["DEFAULT_MODEL"]; ok && model != "" {
 		Cfg.DefaultModel = model
 	}
-	if code, ok := envMap["WEB_LOGIN_CODE"]; ok && code != "" {
-		Cfg.WebLoginCode = code
-	}
-	if fl, ok := envMap["WEB_FIRST_LOGIN"]; ok {
-		Cfg.WebFirstLogin = fl != "false"
-	}
 	if dns, ok := envMap["DNS"]; ok && dns != "" {
 		Cfg.DNS = dns
 		UpdateDNSResolver()
@@ -213,13 +125,6 @@ func reloadSafeConfig() {
 		Cfg.SudoIDs = strings.Fields(sudo)
 	}
 	log.Printf("[CONFIG] hot-reload complete: model=%s max_iter=%d sudos=%d", Cfg.DefaultModel, Cfg.MaxIterations, len(Cfg.SudoIDs))
-}
-
-func ReloadConfig() {
-	reloadSafeConfig()
-	if BroadcastReloadFn != nil {
-		BroadcastReloadFn()
-	}
 }
 
 func StartConfigWatcher() {
@@ -248,7 +153,7 @@ func StartConfigWatcher() {
 					}
 					lastReloadTime = now
 					log.Printf("[CONFIG] .env changed (%s), reloading safe fields...", event.Op)
-					ReloadConfig()
+					reloadSafeConfig()
 				}
 			case err, ok := <-watcher.Errors:
 				if !ok {

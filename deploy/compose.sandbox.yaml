@@ -11,11 +11,8 @@ services:
     env_file: .env.sandbox
     environment:
       HOME: /root
-      WEB_PORT: :8080
       APEXCLAW_GUEST_BOT_API: "true"
       APEXCLAW_TELEGRAM_INGRESS_DB: /root/.apexclaw/telegram-ingress.sqlite3
-    ports:
-      - "127.0.0.1:18080:8080"
     volumes:
       - workspace:/workspace
       - account_data:/root/.apexclaw
@@ -32,12 +29,6 @@ services:
       - SETUID
       - SETFCAP
     pids_limit: 512
-    healthcheck:
-      test: ["CMD", "curl", "--fail", "--silent", "--output", "/dev/null", "http://127.0.0.1:8080/"]
-      interval: 30s
-      timeout: 5s
-      start_period: 60s
-      retries: 3
     # CPU and memory are intentionally uncapped. /proc is container-managed;
     # do not mount the host's /proc, /sys, /dev, home directory or Docker socket.
     logging:

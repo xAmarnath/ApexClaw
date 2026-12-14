@@ -12,9 +12,7 @@ import (
 //go:embed codebuddy.html
 var codeBuddyPage []byte
 
-// CodeBuddyHandler is mounted behind ApexClaw's normal web authentication.
-// The setup-only listener instead wraps it with LoopbackCodeBuddyHandler.
-func CodeBuddyHandler(w http.ResponseWriter, r *http.Request) {
+func codeBuddyHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -85,5 +83,5 @@ func LoopbackCodeBuddyHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Open setup from localhost", 403)
 		return
 	}
-	CodeBuddyHandler(w, r)
+	codeBuddyHandler(w, r)
 }

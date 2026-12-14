@@ -17,12 +17,10 @@ RUN python3 -m venv /opt/camoufox \
     && rm -rf /var/lib/apt/lists/*
 COPY deploy/camoufox_read.py /opt/apexclaw/camoufox_read.py
 COPY --from=builder /out/apexclaw /usr/local/bin/apexclaw
-COPY frontend /opt/apexclaw/frontend
-COPY third_party /opt/apexclaw/third_party
-RUN mkdir -p /workspace /root/.apexclaw && ln -s /opt/apexclaw/frontend /workspace/frontend
+RUN mkdir -p /workspace /root/.apexclaw
 WORKDIR /workspace
 # UID 0 is intentional. The launcher requires a ROOTLESS Docker daemon,
 # so container root maps to an unprivileged VPS account.
 USER 0:0
-ENV HOME=/root WEB_PORT=:8080 AI_PROVIDER=codebuddy DEFAULT_MODEL=deepseek-v4.1-flash
+ENV HOME=/root AI_PROVIDER=codebuddy DEFAULT_MODEL=deepseek-v4.1-flash
 ENTRYPOINT ["/usr/local/bin/apexclaw"]

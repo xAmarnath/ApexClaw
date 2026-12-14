@@ -45,5 +45,4 @@ testdata/local/
 !*.go
 !go.mod
 !go.sum
-!frontend/**
 *.txt

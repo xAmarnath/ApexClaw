@@ -3,7 +3,6 @@ package core
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -11,7 +10,6 @@ import (
 	"io"
 	"log"
 	"maps"
-	"math/big"
 	"net/http"
 	"net/url"
 	"os"
@@ -315,7 +313,6 @@ func (b *TelegramBot) Start() error {
 	b.client.OnCommand("addsudo", b.dedupeTelegramCommand(b.handleAddSudo))
 	b.client.OnCommand("rmsudo", b.dedupeTelegramCommand(b.handleRmSudo))
 	b.client.OnCommand("listsudo", b.dedupeTelegramCommand(b.handleListSudo))
-	b.client.OnCommand("webcode", b.dedupeTelegramCommand(b.handleWebCode))
 	b.client.OnCommand("settings", b.dedupeTelegramCommand(b.handleSettings))
 
 	b.client.On(telegram.OnMessage, func(m *telegram.NewMessage) error {
@@ -353,7 +350,7 @@ func (b *TelegramBot) Start() error {
 			builder.Article(
 				"Ask ApexClaw",
 				"You are not authorized to use this bot.",
-				"Deploy your own: <pre language=\"bash\">curl -fsSL https://claw.gogram.fun | bash</pre>\n\nThen run: <pre language=\"bash\">apexclaw</pre>",
+				"To run your own bot, see the <a href=\"https://github.com/xAmarnath/ApexClaw#quick-start\">ApexClaw setup guide</a>.",
 				&telegram.ArticleOptions{ID: "unauthorized", ReplyMarkup: telegram.NewKeyboard().AddRow(telegram.Button.Data("[unauthorized]", "[unauthorized]")).Build()},
 			)
 			_, err := iq.Answer(builder.Results(), &telegram.InlineSendOptions{CacheTime: 0})
@@ -1217,72 +1214,6 @@ func (b *TelegramBot) handleListSudo(m *telegram.NewMessage) error {
 	return b.handleSudoCommands(m, strings.Fields(m.Text()))
 }
 
-func (b *TelegramBot) handleWebCode(m *telegram.NewMessage) error {
-	userID := strconv.FormatInt(m.SenderID(), 10)
-	if !IsSudo(userID) {
-		return nil
-	}
-	return handleWebCodeCommand(m, strings.Fields(m.Text()))
-}
-
-func handleWebCodeCommand(m *telegram.NewMessage, parts []string) error {
-	if len(parts) == 1 {
-		_, err := m.Reply(
-			"🔐 Web Login Code Commands:\n\n" +
-				"/webcode show — Show current code\n" +
-				"/webcode set <newcode> — Set specific 6-digit code\n" +
-				"/webcode random — Generate random code",
-		)
-		return err
-	}
-
-	switch parts[1] {
-	case "show":
-		_, err := m.Reply(fmt.Sprintf("🔐 Current web login code: `%s`", Cfg.WebLoginCode))
-		return err
-
-	case "set":
-		if len(parts) < 3 {
-			_, err := m.Reply("Usage: /webcode set <6-digit-code>")
-			return err
-		}
-		newCode := parts[2]
-		if !regexp.MustCompile(`^\d{6}$`).MatchString(newCode) {
-			_, err := m.Reply("Error: Code must be exactly 6 digits.")
-			return err
-		}
-		oldCode := Cfg.WebLoginCode
-		Cfg.WebLoginCode = newCode
-		envMap, _ := godotenv.Read()
-		if envMap == nil {
-			envMap = make(map[string]string)
-		}
-		envMap["WEB_LOGIN_CODE"] = newCode
-		envMap["WEB_FIRST_LOGIN"] = "false"
-		godotenv.Write(envMap, ".env")
-		_, err := m.Reply(fmt.Sprintf("Web login code changed!\nOld: `%s`\nNew: `%s`", oldCode, newCode))
-		return err
-
-	case "random":
-		newCode := GenerateRandomCode()
-		oldCode := Cfg.WebLoginCode
-		Cfg.WebLoginCode = newCode
-		envMap, _ := godotenv.Read()
-		if envMap == nil {
-			envMap = make(map[string]string)
-		}
-		envMap["WEB_LOGIN_CODE"] = newCode
-		envMap["WEB_FIRST_LOGIN"] = "false"
-		godotenv.Write(envMap, ".env")
-		_, err := m.Reply(fmt.Sprintf("🎲 Random web login code generated!\nOld: `%s`\nNew: `%s`", oldCode, newCode))
-		return err
-
-	default:
-		_, err := m.Reply("Unknown subcommand. Use: /webcode show | set <code> | random")
-		return err
-	}
-}
-
 // ─── /settings command & inline UI ───────────────────────────────────────────
 
 func (b *TelegramBot) handleSettings(m *telegram.NewMessage) error {
@@ -1304,7 +1235,7 @@ func buildSettingsMenu() (string, *telegram.ReplyInlineMarkup) {
 	if provider == "zai" {
 		keyStatus = "✅ built-in"
 	} else if provider == "codebuddy" {
-		keyStatus = "❌ sign in at /codebuddy"
+		keyStatus = "❌ run apexclaw --codebuddy-login"
 		if model.CodeBuddyConnected() {
 			keyStatus = "✅ browser account connected"
 		}
@@ -1551,9 +1482,4 @@ func (b *TelegramBot) handleSudoCommands(m *telegram.NewMessage, parts []string)
 	envMap["SUDO_IDS"] = strings.Join(newSudos, " ")
 	godotenv.Write(envMap, ".env")
 	return nil
-}
-
-func GenerateRandomCode() string {
-	n, _ := rand.Int(rand.Reader, big.NewInt(900000))
-	return fmt.Sprintf("%06d", n.Int64()+100000)
 }

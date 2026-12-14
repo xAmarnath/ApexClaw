@@ -8,7 +8,6 @@ import (
 
 	"apexclaw/core"
 	"apexclaw/model"
-	"apexclaw/server"
 )
 
 func main() {
@@ -21,16 +20,10 @@ func main() {
 	core.StartConfigWatcher()
 	log.Printf("[TOOLS] loaded: %d", len(core.GlobalRegistry.List()))
 
-	go func() {
-		if err := server.Start(core.Cfg.WebPort); err != nil {
-			log.Printf("[Web] error: %v", err)
-		}
-	}()
-
 	log.Printf("[ApexClaw] starting (model: %s)", core.Cfg.DefaultModel)
 
 	if core.Cfg.TelegramBotToken == "" {
-		log.Printf("[TG] Telegram not configured (optional) - use web UI at http://localhost:8080")
+		log.Printf("[TG] Set TELEGRAM_BOT_TOKEN in .env to enable Telegram")
 	} else {
 		bot, err := core.NewTelegramBot()
 		if err != nil {
