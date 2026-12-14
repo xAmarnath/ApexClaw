@@ -1,364 +1,75 @@
-# 🐾 Apexclaw
+# ApexClaw
 
 <p align="center">
-  <img src="https://img.shields.io/github/stars/amarnathcjd/apexclaw?style=flat-square&color=ff69b4" alt="stars">
-  <img src="https://img.shields.io/github/forks/amarnathcjd/apexclaw?style=flat-square&color=9370db" alt="forks">
-  <img src="https://img.shields.io/github/license/amarnathcjd/apexclaw?style=flat-square&color=00bfff" alt="license">
+  <img src="https://img.shields.io/github/stars/xAmarnath/ApexClaw?style=flat-square" alt="GitHub stars">
+  <img src="https://img.shields.io/github/forks/xAmarnath/ApexClaw?style=flat-square" alt="GitHub forks">
+  <img src="https://img.shields.io/github/license/xAmarnath/ApexClaw?style=flat-square" alt="License">
 </p>
 
-**Your personal AI assistant that lives in Telegram.** Not just a chatbot—a capable agent that thinks, uses tools, and actually gets things done.
+ApexClaw is a self-hosted AI assistant for Telegram and the web. It can work with files, browse the web, run commands, schedule tasks, and remember facts and preferences across conversations. WhatsApp is available as an optional integration.
 
-Apexclaw is powered by GLM and comes with **100+ built-in tools** covering everything from file management and web automation to email, calendar, WhatsApp, and beyond. Ask it anything, and it will figure out how to help.
+## Quick start
 
----
+Build from source with Go 1.25 or later. Use a C compiler and enable CGO for SQLite features, including Telegram ingress storage and WhatsApp sessions.
 
-## ✨ What it can do
-
-- 🖼️ **Analyze images** — Send photos and get detailed descriptions
-- 🎙️ **Transcribe voice** — Reply with voice notes and it transcribes + acts
-- 📱 **WhatsApp integration** — Read and send WhatsApp messages directly
-- 🌐 **Browse the web** — Use a real headless browser to navigate, click, and read
-- 📧 **Email & Calendar** — Read Gmail, send emails, manage Google Calendar events
-- 🧠 **Long-term memory** — Save facts, notes, and a searchable knowledge base
-- 🎬 **Media tools** — Search IMDB, fetch movie details, download YouTube videos
-- 🐍 **Run code** — Execute Python scripts, shell commands, system operations
-- 🗺️ **Travel & navigation** — Flight searches, geocoding, directions, timezone conversion
-- 📊 **Data & finance** — Live stock prices, currency conversion, weather, news
-- 💬 **Interactive buttons** — Send messages with inline buttons for quick actions
-- 🎯 **Task automation** — Schedule tasks, Pomodoro timers, daily digests
-
----
-
-## 🚀 Quick Start
-
-### One-line install (Linux/macOS)
-
-```bash
-curl -fsSL https://claw.gogram.fun | bash
-apexclaw
-```
-
-This automatically:
-1. Downloads the latest binary for your OS
-2. Installs to `/usr/local/bin` or `~/.local/bin`
-3. Launches an interactive setup wizard
-4. Prompts for Telegram credentials
-5. Starts the agent
-
-### Manual build
-
-```bash
-# Requirements: Go 1.22+, ffmpeg (for voice)
-git clone https://github.com/amarnathcjd/apexclaw
-cd apexclaw
+```sh
+git clone https://github.com/xAmarnath/ApexClaw.git
+cd ApexClaw
+cp .env.example .env
 go build -o apexclaw .
 ./apexclaw
 ```
 
-On first run, you'll be prompted for:
-- **Telegram API ID** (from [my.telegram.org](https://my.telegram.org))
-- **Telegram API Hash** (from [my.telegram.org](https://my.telegram.org))
-- **Bot Token** (from [@BotFather](https://t.me/botfather))
-- **Owner ID** (your Telegram Chat ID)
+Before starting the app, set a private `WEB_LOGIN_CODE` in `.env`. To keep the dashboard local, set `WEB_PORT=127.0.0.1:8080`, then open [http://127.0.0.1:8080](http://127.0.0.1:8080). Keep credentials and session files on your machine.
 
----
+### Model providers
 
-## 🔧 Setup Guides
-
-### Gmail (Maton API)
-
-For best email experience, use the new Maton API integration:
-
-1. Get an API key from [maton.ai/settings](https://maton.ai/settings)
-2. Add to `.env`:
-```ini
-MATON_API_KEY=your_api_key_here
-```
-3. Done! The following tools are now available:
-   - `gmail_list_messages` — List/search emails with filters (unread, starred, from, subject, date range, attachments)
-   - `gmail_get_message` — Get full message details by ID
-   - `gmail_send_message` — Send emails (supports CC, BCC)
-   - `gmail_modify_labels` — Add/remove labels (starred, unread, trash, important, etc.)
-
-**Legacy email (IMAP/SMTP):**
-```ini
-EMAIL_ADDRESS=your.email@gmail.com
-EMAIL_PASSWORD=your-16-char-app-password
-EMAIL_IMAP_HOST=imap.gmail.com
-EMAIL_IMAP_PORT=993
-EMAIL_SMTP_HOST=smtp.gmail.com
-EMAIL_SMTP_PORT=587
-```
-
-### Google Calendar (Maton API)
-
-Same Maton API key unlocks calendar tools:
-- `calendar_list_events` — List upcoming events (with date ranges, max 250)
-- `calendar_create_event` — Create events with attendees, location, description
-- `calendar_delete_event` — Delete events by ID
-- `calendar_update_event` — Update existing events
-
-Times use RFC 3339 format: `2024-01-15T10:00:00Z`
-
-### WhatsApp Integration
-
-WhatsApp support via official reverse engineering:
-
-1. Start apexclaw and trigger WhatsApp connection
-2. Scan the QR code with your WhatsApp phone
-3. Connection saved to `~/.apexclaw/whatsapp/store.db`
-4. Available tools:
-   - Send/receive WhatsApp messages
-   - Integrated with AI responses (replies in WhatsApp)
-
----
-
-## 🧰 All Tools
-
-### System & Execution
-| Tool | Purpose |
-|---|---|
-| `exec` | Run shell commands with auto-detected timeout |
-| `run_python` | Execute Python scripts |
-| `system_info` | Get CPU, RAM, disk usage |
-| `process_list` | List running processes |
-| `kill_process` | Terminate a process by PID |
-| `clipboard_get` | Read clipboard contents |
-| `clipboard_set` | Write to clipboard |
-
-### Files & Directory
-| Tool | Purpose |
-|---|---|
-| `read_file` | Read file contents |
-| `write_file` | Write or create files |
-| `append_file` | Append content to file |
-| `list_dir` | List directory contents |
-| `create_dir` | Create directories |
-| `delete_file` | Delete files |
-| `move_file` | Move or rename files |
-| `search_files` | Find files by pattern |
-
-### Memory & Knowledge Base
-| Tool | Purpose |
-|---|---|
-| `save_fact` | Persist a key-value fact |
-| `recall_fact` | Retrieve saved facts |
-| `list_facts` | List all facts |
-| `delete_fact` | Delete a fact |
-| `update_note` | Create/overwrite named notes |
-| `kb_add` | Add to searchable knowledge base |
-| `kb_search` | Search KB with TF-IDF ranking |
-| `kb_list` | List KB entries |
-| `kb_delete` | Remove from KB |
-
-### Web & Search
-| Tool | Purpose |
-|---|---|
-| `web_fetch` | Fetch and read webpages |
-| `web_search` | Search the web with results |
-| `http_request` | Make raw HTTP requests |
-| `rss_feed` | Parse RSS/Atom feeds |
-| `wikipedia` | Search and read Wikipedia |
-| `news_headlines` | Get live news headlines |
-| `reddit_feed` | Read top posts from subreddits |
-| `youtube_search` | Search YouTube videos |
-
-### Media & Entertainment
-| Tool | Purpose |
-|---|---|
-| `imdb_search` | Search movies, shows, actors |
-| `imdb_title` | Get details for IMDB ID |
-| `pinterest_search` | Search Pinterest boards/pins |
-| `pinterest_get_pin` | Get Pinterest pin details |
-| `download_ytdlp` | Download videos/audio via yt-dlp |
-| `download_aria2c` | Download files via aria2c |
-
-### Browser Automation
-| Tool | Purpose |
-|---|---|
-| `browser_open` | Open URL in headless Chrome |
-| `browser_click` | Click elements by CSS selector |
-| `browser_type` | Type into inputs |
-| `browser_get_text` | Extract page text |
-| `browser_eval` | Run JavaScript on page |
-| `browser_screenshot` | Take page screenshots |
-
-### Email & Communication
-| Tool | Purpose |
-|---|---|
-| `gmail_list_messages` | List/search Gmail (with filters) |
-| `gmail_get_message` | Get full message by ID |
-| `gmail_send_message` | Send emails with CC/BCC |
-| `gmail_modify_labels` | Add/remove Gmail labels |
-| `read_email` | Read emails (IMAP legacy) |
-| `send_email` | Send emails (SMTP legacy) |
-| `text_to_speech` | Convert text to voice notes |
-
-### Calendar & Scheduling
-| Tool | Purpose |
-|---|---|
-| `calendar_list_events` | List calendar events |
-| `calendar_create_event` | Create events |
-| `calendar_update_event` | Update events |
-| `calendar_delete_event` | Delete events |
-| `schedule_task` | Schedule one-off or repeating tasks |
-| `cancel_task` | Cancel scheduled tasks |
-| `list_tasks` | List all scheduled tasks |
-| `timer` | Set countdown timers |
-| `pomodoro` | Start Pomodoro sessions |
-
-### GitHub
-| Tool | Purpose |
-|---|---|
-| `github_search` | Search repositories |
-| `github_read_file` | Read files from repos |
-
-### Travel & Navigation
-| Tool | Purpose |
-|---|---|
-| `flight_airport_search` | Look up airport info |
-| `flight_route_search` | Search flight routes |
-| `flight_countries` | List supported countries |
-| `nav_geocode` | Geocode addresses to coordinates |
-| `nav_route` | Get directions between points |
-| `nav_sunshade` | Calculate sun shading for drives |
-
-### Data & Utilities
-| Tool | Purpose |
-|---|---|
-| `weather` | Get live weather by location |
-| `stock_price` | Get live stock prices |
-| `currency_convert` | Convert between currencies |
-| `unit_convert` | Convert units (length, weight, temp, etc.) |
-| `timezone_convert` | Convert times between timezones |
-| `translate` | Translate text to other languages |
-| `ip_lookup` | Look up IP information |
-| `dns_lookup` | Resolve DNS records |
-| `calculate` | Evaluate math expressions |
-| `hash_text` | Hash strings (MD5, SHA256, etc.) |
-| `encode_decode` | Base64 encode/decode |
-| `regex_match` | Test regex patterns |
-| `color_info` | Get hex/RGB color info |
-| `text_process` | Trim, split, replace text |
-| `datetime` | Get current date/time |
-| `random` | Generate random numbers |
-| `echo` | Echo back messages |
-
-### Productivity
-| Tool | Purpose |
-|---|---|
-| `todo_add` | Add to-do items |
-| `todo_list` | List all to-dos |
-| `todo_done` | Mark to-do as done |
-| `todo_delete` | Delete to-do items |
-| `daily_digest` | Set up daily briefing |
-| `cron_status` | Check scheduled task status |
-
-### Documents
-| Tool | Purpose |
-|---|---|
-| `read_document` | Read stored documents |
-| `list_documents` | List all documents |
-| `summarize_document` | Summarize documents |
+ApexClaw supports Z.ai, NVIDIA, OpenRouter, Groq, and CodeBuddy. Choose the provider and model in the web dashboard or with Telegram’s `/settings` command. Use the provider’s credential settings or the variables in [`.env.example`](.env.example). For CodeBuddy, open `/codebuddy` on your dashboard to sign in with your browser.
 
 ### Telegram
-| Tool | Purpose |
-|---|---|
-| `tg_send_message` | Send text messages |
-| `tg_send_file` | Send files/photos |
-| `tg_send_message_buttons` | Send messages with inline buttons |
-| `tg_download` | Download Telegram media |
-| `tg_get_chat_info` | Get chat/user info |
-| `tg_forward` | Forward messages |
-| `tg_delete_msg` | Delete messages |
-| `tg_pin_msg` | Pin messages |
-| `tg_react` | React with emojis |
-| `tg_get_reply` | Get replied-to message |
-| `set_bot_dp` | Update bot profile picture |
 
----
+| Setting | Where to get it |
+| --- | --- |
+| `TELEGRAM_BOT_TOKEN` | Create a bot with [@BotFather](https://t.me/BotFather). |
+| `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` | Create a Telegram API application at [my.telegram.org](https://my.telegram.org). |
+| `OWNER_ID` | Use your numeric Telegram user ID. |
 
-## 🔐 Web Dashboard (Optional)
+For dashboard-only use, leave `TELEGRAM_BOT_TOKEN` empty. To transcribe Telegram voice notes, install `ffmpeg` and set `GOOGLE_SPEECH_API_KEY` in `.env`.
 
-Apexclaw includes a web interface for settings and monitoring:
+### WhatsApp
 
-- **Default login code**: `123456` (shown on first startup)
-- **JWT authentication**: 1-hour sessions with refresh tokens
-- **Change code anytime**: Via web UI or Telegram `/webcode` command
-- **Telegram integration**: Use `/webcode show/set/random` to manage codes
+Set `WA_OWNER_ID` in `.env`, start ApexClaw, and scan the QR code displayed in the terminal from WhatsApp’s Linked Devices screen. The session is stored in `wasession.db`.
 
-To access the dashboard:
-1. Start apexclaw
-2. Open `http://localhost:8080`
-3. Enter the 6-digit login code
-4. Manage settings, view logs, and monitor activity
+### Docker sandbox
 
----
+The [sandbox Compose configuration](deploy/compose.sandbox.yaml) binds the dashboard to `127.0.0.1:18080`. On a Linux host with rootless Docker and Docker Compose, copy [`deploy/.env.sandbox.example`](deploy/.env.sandbox.example) to `deploy/.env.sandbox`, set a private login code and a random JWT secret, then run `sh deploy/start-sandbox.sh` as your unprivileged Docker user.
 
-## 📝 Adding Custom Tools
+## Built-in tools
 
-Create a new `ToolDef` in any file under `tools/` directory and register it in `tools/tools.go`:
+The registry in [`tools/tools.go`](tools/tools.go) defines the tool list. Some tools require a connected account, provider credentials, or a local executable. Set `TAVILY_API_KEY` for `tavily_search`.
 
-```go
-var MyTool = &core.ToolDef{
-	Name: "my_tool",
-	Description: "What your tool does",
-	Args: []core.ToolArg{
-		{Name: "input", Description: "Input parameter", Required: true},
-	},
-	Execute: func(args map[string]string) string {
-		// Your implementation here
-		return result
-	},
-}
-```
+| Category | Tools |
+| --- | --- |
+| Command execution | `exec`, `exec_chain`, `run_python` |
+| System and app control | `system_info`, `process_list`, `kill_process`, `update_claw`, `restart_claw`, `kill_claw` |
+| Files | `read_file`, `write_file`, `edit_file`, `append_file`, `grep_file`, `list_dir`, `create_dir`, `delete_file`, `move_file`, `search_files`, `read_tool_output` |
+| Web and research | `web_fetch`, `web_search`, `tavily_search`, `camoufox_read`, `http_request`, `arxiv_search`, `hackernews_top`, `dns_lookup` |
+| Data and time | `json_query`, `datetime` |
+| Scheduling | `schedule_task`, `list_tasks`, `cancel_task`, `cancel_tasks_by_tag`, `pause_task`, `resume_task` |
+| Skills and memory | `skill_list`, `skill_load`, `skill_save`, `skill_delete`, `memory_save`, `memory_recall`, `memory_forget` |
+| Git | `git_status`, `git_diff`, `git_log`, `git_show`, `git_branch_list`, `git_commit`, `git_branch_create`, `git_checkout`, `git_pull`, `git_push` |
+| GitHub | `gh_pr_view`, `gh_run_view` |
+| Telegram messaging | `tg_send_message`, `tg_send_file`, `tg_send_photo`, `tg_send_album`, `tg_send_location`, `tg_send_message_buttons`, `tg_send_rich`, `tg_download`, `tg_get_file`, `tg_forward`, `tg_get_message`, `tg_edit_message`, `tg_delete_msg`, `tg_reply_message`, `tg_get_replies`, `tg_get_comments`, `tg_react` |
+| Telegram chat management | `tg_pin_msg`, `tg_unpin_msg`, `tg_get_chat_info`, `tg_get_members`, `tg_broadcast`, `tg_create_invite`, `tg_get_profile_photos`, `tg_ban_user`, `tg_mute_user`, `tg_kick_user`, `tg_promote_admin`, `tg_demote_admin`, `set_bot_dp` |
+| WhatsApp | `wa_send_message`, `wa_send_file`, `wa_get_contacts`, `wa_get_groups` |
+| Z.ai | `zai_image_generate`, `zai_image_edit`, `zai_research`, `zai_agent` |
 
-Apexclaw automatically picks it up—no restart needed (in debug mode).
+## Contributing
 
----
+To add a built-in tool, define a `ToolDef` in the `tools` package and add it to the list in [`tools/tools.go`](tools/tools.go). Run `go test ./...` and `node --test frontend/stream.test.js` before opening a pull request.
 
-## 📊 Logging & Debugging
+Report bugs and request features through [GitHub Issues](https://github.com/xAmarnath/ApexClaw/issues). For questions, contact [@roseloverx](https://t.me/roseloverx) on Telegram.
 
-Apexclaw logs to `~/.apexclaw/logs/` with rotating files. Log levels: DEBUG, INFO, WARN, ERROR.
+## License
 
-Use the execution profiler to trace tool calls:
-- `debug_trace` tool — Track timing, results, and context for each tool execution
-- Helps identify slow operations or failures
-
----
-
-## 📦 Dependencies
-
-- **Go 1.22+**
-- **ffmpeg** (for voice transcription)
-- Built-in support for:
-  - Telegram Bot API
-  - Chrome/Chromium (for browser automation)
-
----
-
-## 🎯 Planned Features
-
-- [ ] Web plugin system for third-party tools
-- [ ] Persistent refresh token storage
-- [ ] Vector embeddings for smarter memory recall
-- [ ] Mobile app companion
-- [ ] Multi-language interface
-
----
-
-## 📄 License
-
-MIT License — See LICENSE file for details
-
----
-
-## 🤝 Contributing
-
-Found a bug or have a feature request? Open an issue or pull request on GitHub.
-
-Questions? Contact [@amarnathcjd](https://t.me/amarnathcjd) on Telegram.
-
----
-
-**Apexclaw** — *An AI assistant that actually gets things done.*
+ApexClaw is available under the [MIT License](LICENSE).
