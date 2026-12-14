@@ -35,7 +35,6 @@ type TelegramBot struct {
 	botID        int64
 	ingress      *telegramIngress
 	pendingFiles telegramPendingFiles
-	activeTasks  sync.Map
 }
 
 var (
@@ -444,8 +443,8 @@ func (b *TelegramBot) Start() error {
 			return nil
 		}
 
-		if token, ok := strings.CutPrefix(c.DataString(), "task:cancel:"); ok {
-			b.cancelTelegramTask(c, userID, token)
+		if strings.HasPrefix(c.DataString(), "task:cancel:") {
+			c.Answer("Use /cancel to stop an active task.")
 			return nil
 		}
 
@@ -481,7 +480,7 @@ func (b *TelegramBot) Start() error {
 			c.Answer("Resuming...")
 			session := GetOrCreateAgentSession(telegramSessionKey(userID, c.ChatID))
 			requestID := fmt.Sprintf("%s:continue:%d", userID, c.QueryID)
-			onChunk, _, done := b.newStreamHandler(c.ChatID, int64(c.MessageID), requestID, session)
+			onChunk, _, done := b.newStreamHandler(c.ChatID, int64(c.MessageID), requestID)
 			cbCtx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			result, err := session.runTelegramTurn(cbCtx, requestID, "Please continue from where you left off and complete the task.", nil, onChunk, func(string) bool { return false })
@@ -512,7 +511,7 @@ func (b *TelegramBot) Start() error {
 		}
 
 		session := GetOrCreateAgentSession(telegramSessionKey(userID, c.ChatID))
-		onChunk, _, done := b.newStreamHandler(c.ChatID, int64(c.MessageID), requestID, session)
+		onChunk, _, done := b.newStreamHandler(c.ChatID, int64(c.MessageID), requestID)
 		cbCtx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		result, err := session.runTelegramInput(cbCtx, requestID, cbMsg, nil, onChunk)
@@ -714,7 +713,7 @@ func (b *TelegramBot) handleTextRequest(m *telegram.NewMessage, text string, par
 		text = ctxPrefix + "\n" + text
 	}
 
-	onChunk, _, done := b.newStreamHandler(m.ChannelID(), int64(m.ID), requestID, session)
+	onChunk, _, done := b.newStreamHandler(m.ChannelID(), int64(m.ID), requestID)
 	result, err := session.runTelegramInput(timeoutCtx, requestID, text, attachments, onChunk)
 
 	finishTelegramTurn(onChunk, done, result, err)
@@ -774,7 +773,7 @@ func (b *TelegramBot) handleVoice(m *telegram.NewMessage) error {
 	defer cancel()
 
 	session := GetOrCreateAgentSession(telegramMessageSessionKey(userID, m))
-	onChunk, _, done := b.newStreamHandler(m.ChannelID(), int64(m.ID), requestID, session)
+	onChunk, _, done := b.newStreamHandler(m.ChannelID(), int64(m.ID), requestID)
 	result, err := session.runTelegramInput(timeoutCtx, requestID, transcribed, nil, onChunk)
 	finishTelegramTurn(onChunk, done, result, err)
 	return nil
@@ -847,7 +846,7 @@ func (b *TelegramBot) handleFile(m *telegram.NewMessage) error {
 		}
 	}
 
-	onChunk, _, done := b.newStreamHandler(m.ChannelID(), int64(m.ID), requestID, session)
+	onChunk, _, done := b.newStreamHandler(m.ChannelID(), int64(m.ID), requestID)
 	result, err := session.runTelegramInput(ctx, requestID, caption, attachments, onChunk)
 	finishTelegramTurn(onChunk, done, result, err)
 	return nil
@@ -963,29 +962,28 @@ func isTGSendTool(label string) bool {
 
 // The status message becomes the first part of the final reply. If a tool
 // already delivered the answer, remove the status instead.
-func (b *TelegramBot) newStreamHandler(chatID int64, replyToMsgID int64, senderID string, session *AgentSession) (func(string), func(), func()) {
+func (b *TelegramBot) newStreamHandler(chatID int64, replyToMsgID int64, senderID string) (func(string), func(), func()) {
 	var mu sync.Mutex
 	var final string
 	var sent, closed bool
 	var statusID int32
 	opts := &telegram.SendOptions{ReplyID: int32(replyToMsgID), RandomID: telegramReplyRandomID(senderID, chatID, replyToMsgID)}
 	mayAlreadyHaveReply := getTelegramContext(senderID)["callback_data"] == nil
-	owner, _, _ := strings.Cut(senderID, ":")
-	sum := sha256.Sum256([]byte(senderID))
-	token := fmt.Sprintf("%x", sum[:12])
-	b.activeTasks.Store(token, telegramTaskControl{session: session, requestID: senderID, owner: owner, chatID: chatID})
+	var pendingStatus string
 	statusOptions := *opts
-	statusOptions.ReplyMarkup = telegram.NewKeyboard().AddRow(telegram.Button.Data("Cancel task", "task:cancel:"+token)).Build()
+	statusOptions.RandomID = telegramReplyRandomID("progress", opts.RandomID, 0)
 	progress := newTelegramProgress(700*time.Millisecond, telegramProgressInterval, func(stage string) error {
 		if statusID != 0 {
 			return editTelegramText(b.client, chatID, statusID, stage, &statusOptions)
 		}
 		if mayAlreadyHaveReply {
-			if existing, err := b.existingTelegramReply(chatID, int32(replyToMsgID)); err == nil && existing != 0 {
+			if existing, err := b.existingTelegramReply(chatID, int32(replyToMsgID)); err == nil && existing != nil {
 				return fmt.Errorf("the request already has a reply")
 			}
 		}
-		msg, err := sendTelegramChunk(b.client, chatID, telegramHTML(stage), &statusOptions)
+		status := telegramHTML(stage)
+		pendingStatus = telegramPlain(status)
+		msg, err := sendTelegramChunk(b.client, chatID, status, &statusOptions)
 		if err == nil && msg != nil {
 			statusID = msg.ID
 		}
@@ -1023,7 +1021,6 @@ func (b *TelegramBot) newStreamHandler(chatID int64, replyToMsgID int64, senderI
 	var once sync.Once
 	done := func() {
 		once.Do(func() {
-			b.activeTasks.Delete(token)
 			progress.finish()
 			mu.Lock()
 			closed = true
@@ -1037,30 +1034,32 @@ func (b *TelegramBot) newStreamHandler(chatID int64, replyToMsgID int64, senderI
 				return
 			}
 			if mayAlreadyHaveReply && statusID == 0 {
-				if existing, err := b.existingTelegramReply(chatID, int32(replyToMsgID)); err == nil && existing != 0 {
-					log.Printf("[TG] suppressed second reply peer=%d parent=%d existing=%d", chatID, replyToMsgID, existing)
-					return
+				if existing, err := b.existingTelegramReply(chatID, int32(replyToMsgID)); err == nil && existing != nil {
+					// The progress send can reach Telegram even when its response is lost.
+					if pendingStatus != "" && existing.Text() == pendingStatus {
+						statusID = existing.ID
+					} else {
+						log.Printf("[TG] suppressed second reply peer=%d parent=%d existing=%d", chatID, replyToMsgID, existing.ID)
+						return
+					}
 				}
-			}
-			if statusID != 0 {
-				opts.ReplyMarkup = &telegram.ReplyInlineMarkup{}
 			}
 			if explanation, ok := strings.CutPrefix(text, "[MAX_ITERATIONS]"); ok {
 				text = strings.TrimSpace(explanation) + "\n\n<i>Reached the step limit. Would you like to continue?</i>"
 				opts.ReplyMarkup = telegramStepLimitButtons()
 			}
 			chunks := splitTelegramHTML(telegramHTML(text), 3800)
-			err := deliverTelegramReply(chunks, statusID, opts,
+			replaced, err := deliverTelegramReply(chunks, statusID, opts,
 				func(id int32, chunk string, part *telegram.SendOptions) error {
-					if part != nil && part.ReplyMarkup == nil {
-						part.ReplyMarkup = &telegram.ReplyInlineMarkup{}
-					}
 					return editTelegramChunk(b.client, chatID, id, chunk, part)
 				},
 				func(chunk string, part *telegram.SendOptions) error {
 					_, err := sendTelegramChunk(b.client, chatID, chunk, part)
 					return err
 				})
+			if replaced {
+				_, _ = b.client.DeleteMessages(chatID, []int32{statusID})
+			}
 			if err != nil {
 				log.Printf("[TG] final delivery failed peer=%d msg=%d: %v", chatID, replyToMsgID, err)
 			} else {

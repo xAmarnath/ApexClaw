@@ -430,20 +430,47 @@ func sendTelegramText(client *telegram.Client, peer any, text string, opts *tele
 	return sent, nil
 }
 
+// Only explicit Telegram rejections allow a new send after a failed edit.
+func telegramRejectedFinalEdit(err error) bool {
+	if telegramFormatError(err) {
+		return true
+	}
+	message := strings.ToUpper(err.Error())
+	for _, code := range []string{"REPLY_MARKUP_INVALID", "MESSAGE_ID_INVALID", "MESSAGE_EDIT_TIME_EXPIRED", "MESSAGE_AUTHOR_REQUIRED", "MESSAGE_EMPTY"} {
+		if strings.Contains(message, code) {
+			return true
+		}
+	}
+	return false
+}
+
 func deliverTelegramReply(chunks []string, progressID int32, opts *telegram.SendOptions,
 	edit func(int32, string, *telegram.SendOptions) error,
-	send func(string, *telegram.SendOptions) error) error {
+	send func(string, *telegram.SendOptions) error) (replaced bool, err error) {
 	for i, chunk := range chunks {
 		part := telegramTextPartOptions(opts, i, len(chunks))
 		if i == 0 && progressID != 0 {
-			if err := edit(progressID, chunk, part); err != nil {
-				return err // Do not resend after an uncertain edit.
+			if err := edit(progressID, chunk, part); err == nil {
+				continue
+			} else if !telegramRejectedFinalEdit(err) {
+				return false, err
 			}
-		} else if err := send(chunk, part); err != nil {
-			return err
+		}
+		err := send(chunk, part)
+		if err != nil && part != nil && part.ReplyMarkup != nil && strings.Contains(strings.ToUpper(err.Error()), "REPLY_MARKUP_INVALID") {
+			// A rejected keyboard should never cost the answer text.
+			plain := *part
+			plain.ReplyMarkup = nil
+			err = send(chunk, &plain)
+		}
+		if err != nil {
+			return replaced, err
+		}
+		if i == 0 && progressID != 0 {
+			replaced = true
 		}
 	}
-	return nil
+	return replaced, nil
 }
 
 func editTelegramText(client *telegram.Client, peer any, id int32, text string, opts *telegram.SendOptions) error {
@@ -633,25 +660,25 @@ func telegramReplyRandomID(requestID string, chatID, replyID int64) int64 {
 // Telegram can deliver a request to more than one authorized bot session.
 // Check nearby message IDs immediately before a regular reply so an answer
 // already posted by another session is not followed by a second answer.
-func (b *TelegramBot) existingTelegramReply(peer int64, parent int32) (int32, error) {
+func (b *TelegramBot) existingTelegramReply(peer int64, parent int32) (*telegram.NewMessage, error) {
 	if b.botID == 0 || parent <= 0 {
-		return 0, nil
+		return nil, nil
 	}
 	ids := make([]int32, 0, 24)
 	for id := int64(parent) + 1; id <= int64(parent)+24 && id <= 2147483647; id++ {
 		ids = append(ids, int32(id))
 	}
 	if len(ids) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 	messages, err := b.client.GetMessages(peer, &telegram.SearchOption{IDs: ids})
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	return findTelegramReply(messages, peer, parent, b.botID), nil
 }
 
-func findTelegramReply(messages []telegram.NewMessage, peer int64, parent int32, botID int64) int32 {
+func findTelegramReply(messages []telegram.NewMessage, peer int64, parent int32, botID int64) *telegram.NewMessage {
 	for i := range messages {
 		m := &messages[i]
 		if m.Message == nil || m.ID <= parent || m.ChannelID() != peer || m.ReplyToMsgID() != parent {
@@ -659,8 +686,8 @@ func findTelegramReply(messages []telegram.NewMessage, peer int64, parent int32,
 		}
 		from, _ := m.Message.FromID.(*telegram.PeerUser)
 		if m.IsOutgoing() || (from != nil && from.UserID == botID) {
-			return m.ID
+			return m
 		}
 	}
-	return 0
+	return nil
 }

@@ -48,7 +48,7 @@ ApexClaw supports Z.ai, NVIDIA, OpenRouter, Groq, and CodeBuddy. Choose the prov
 
 To transcribe Telegram voice notes, install `ffmpeg` and set `GOOGLE_SPEECH_API_KEY` in `.env`.
 
-While a task is running, send a follow-up in a direct chat or reply to ApexClaw in the same group topic. ApexClaw pauses the previous work, applies your new instructions, and keeps the conversation context. Long tasks show a progress message with a **Cancel task** button. Use `/cancel` to stop the current conversation's task, `/status` to check it, or `/parallel` to start a separate task.
+While a task is running, send a follow-up in a direct chat or reply to ApexClaw in the same group topic. ApexClaw pauses the previous work, applies your new instructions, and keeps the conversation context. Long tasks show progress in one editable message. Use `/cancel` to stop the current conversation's task, `/status` to check it, or `/parallel` to start a separate task.
 
 ### WhatsApp
 

@@ -685,30 +685,6 @@ func (p *telegramProgress) finish() {
 
 const telegramCanceledText = "Task canceled."
 
-type telegramTaskControl struct {
-	session          *AgentSession
-	requestID, owner string
-	chatID           int64
-}
-
-func (b *TelegramBot) cancelTelegramTask(c *telegram.CallbackQuery, userID, token string) {
-	value, ok := b.activeTasks.Load(token)
-	if ok {
-		task := value.(telegramTaskControl)
-		// Group and channel peers have a marked ID and a raw chat ID.
-		peer := (&telegram.NewMessage{Message: &telegram.MessageObj{PeerID: c.Peer}}).ChannelID()
-		if task.owner != userID || (task.chatID != peer && task.chatID != c.ChatID) {
-			c.Answer("Only the person who started this task can cancel it.")
-			return
-		}
-		if task.session.cancelTelegramTurn(task.requestID) {
-			c.Answer("Canceling task...")
-			return
-		}
-	}
-	c.Answer("This task is no longer running.")
-}
-
 func (b *TelegramBot) handleCancel(m *telegram.NewMessage) error {
 	user := strconv.FormatInt(m.SenderID(), 10)
 	if !IsSudo(user) {
