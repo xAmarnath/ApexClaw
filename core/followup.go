@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	"apexclaw/model"
 )
@@ -27,6 +29,9 @@ type activeTurn struct {
 	accepting  bool
 	canceled   bool
 	senderID   string
+	startedAt  time.Time
+	running    []telegramProgressStep
+	completed  int
 	pending    []followupInput
 	workCancel context.CancelFunc
 	cancel     context.CancelCauseFunc
@@ -141,14 +146,20 @@ func (s *AgentSession) runTelegramTurn(ctx context.Context, senderID, text strin
 	}
 	turnCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	turn = &activeTurn{accepting: true, senderID: senderID, cancel: cancel, done: make(chan struct{})}
+	turn = &activeTurn{accepting: true, senderID: senderID, startedAt: time.Now(), cancel: cancel, done: make(chan struct{})}
 	s.activeTurn = turn
 	s.mu.Unlock()
 	if onChunk != nil {
 		onChunk(telegramTaskStarted)
 	}
+	recordProgress := func(chunk string) {
+		s.updateTelegramTaskProgress(turn, chunk)
+		if onChunk != nil {
+			onChunk(chunk)
+		}
+	}
 	for {
-		result, err := s.runStreamWithFiles(turnCtx, senderID, text, files, onChunk, turn)
+		result, err := s.runStreamWithFiles(turnCtx, senderID, text, files, recordProgress, turn)
 		s.mu.Lock()
 		// Consume input that arrived during finalization before releasing the
 		// conversation to the next queued request.
@@ -179,4 +190,24 @@ func (s *AgentSession) hasPendingFollowups() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.activeTurn != nil && len(s.activeTurn.pending) > 0
+}
+
+func (s *AgentSession) updateTelegramTaskProgress(turn *activeTurn, chunk string) {
+	id, label, started, ok := telegramProgressEvent(chunk)
+	if !ok && chunk != telegramTaskSteered {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if chunk == telegramTaskSteered {
+		turn.running = nil
+	} else if started {
+		turn.running = append(turn.running, telegramProgressStep{id: id, label: telegramToolActivity(label)})
+	} else {
+		before := len(turn.running)
+		turn.running = slices.DeleteFunc(turn.running, func(step telegramProgressStep) bool { return step.id == id })
+		if len(turn.running) < before {
+			turn.completed++
+		}
+	}
 }

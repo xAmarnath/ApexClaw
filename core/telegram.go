@@ -996,9 +996,13 @@ func (b *TelegramBot) newStreamHandler(chatID int64, replyToMsgID int64, senderI
 		case telegramTaskSteered:
 			progress.redirect()
 		case "__FOLLOWUP__\n":
-			b.safeSendText(chatID, replyToMsgID, "Follow-up received. Applying it to the current task.")
+			// The active task reports the follow-up in its existing progress message.
 		default:
-			progress.observe(chunk)
+			if strings.HasPrefix(chunk, "__QUEUED:") {
+				progress.queue()
+			} else {
+				progress.observe(chunk)
+			}
 		}
 		mu.Lock()
 		defer mu.Unlock()

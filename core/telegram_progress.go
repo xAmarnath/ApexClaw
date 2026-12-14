@@ -450,6 +450,7 @@ type telegramProgressStep struct {
 type telegramProgress struct {
 	mu                                  sync.Mutex
 	timer                               *time.Timer
+	writing                             chan struct{}
 	closed, shown                       bool
 	live                                bool
 	stage                               string
@@ -460,6 +461,7 @@ type telegramProgress struct {
 	firstDelay, interval                time.Duration
 	write                               func(string) error
 	running                             []telegramProgressStep
+	completed                           int
 	shownLabels                         map[string]bool
 }
 
@@ -478,11 +480,24 @@ func (p *telegramProgress) startAfter(delay time.Duration) {
 	p.schedule()
 }
 
+func (p *telegramProgress) queue() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stage = "Queued for this conversation."
+	p.stageAt = time.Now().Add(2 * time.Second)
+	p.schedule()
+}
+
 func (p *telegramProgress) startTask() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.live = true
 	p.startedAt = time.Now()
+	if p.shown || p.writing != nil {
+		p.stage, p.stageAt = "Preparing a reply...", p.startedAt
+	} else {
+		p.stage = ""
+	}
 	p.ackAt = time.Now().Add(2 * time.Second)
 	p.schedule()
 }
@@ -505,15 +520,7 @@ func (p *telegramProgress) acknowledge() {
 }
 
 func (p *telegramProgress) observe(chunk string) {
-	raw, started := strings.CutPrefix(chunk, "__TOOL_CALL:")
-	if !started {
-		var finished bool
-		raw, finished = strings.CutPrefix(chunk, "__TOOL_RESULT:")
-		if !finished {
-			return
-		}
-	}
-	id, label, ok := telegramToolProgressEvent(raw)
+	id, label, started, ok := telegramProgressEvent(chunk)
 	if !ok {
 		return
 	}
@@ -526,15 +533,20 @@ func (p *telegramProgress) observe(chunk string) {
 
 	if started {
 		phase := telegramProgressPhase(label)
-		if phase == "" && (isTGSendTool(label) || telegramToolActivity(label) == telegramUnknownActivity) {
+		if phase == "" && !p.live && (isTGSendTool(label) || telegramToolActivity(label) == telegramUnknownActivity) {
 			return
 		}
 		if p.heartbeatAt.IsZero() {
 			p.heartbeatAt = time.Now().Add(p.heartbeatInterval)
 		}
-		p.running = append(p.running, telegramProgressStep{id: id, label: label, phase: phase, since: time.Now()})
+		p.running = append(p.running, telegramProgressStep{id: id, label: telegramToolActivity(label), phase: phase, since: time.Now()})
 	} else {
+		before := len(p.running)
 		p.running = slices.DeleteFunc(p.running, func(step telegramProgressStep) bool { return step.id == id })
+		if len(p.running) == before {
+			return
+		}
+		p.completed++
 		if len(p.running) == 0 {
 			if !p.shown {
 				p.heartbeatAt = time.Time{}
@@ -544,6 +556,38 @@ func (p *telegramProgress) observe(chunk string) {
 		}
 	}
 	p.schedule()
+}
+
+func telegramProgressEvent(chunk string) (id, label string, started, ok bool) {
+	raw, started := strings.CutPrefix(chunk, "__TOOL_CALL:")
+	if !started {
+		var finished bool
+		raw, finished = strings.CutPrefix(chunk, "__TOOL_RESULT:")
+		if !finished {
+			return "", "", false, false
+		}
+	}
+	id, label, ok = telegramToolProgressEvent(raw)
+	return id, label, started, ok
+}
+
+func telegramActivityLine(label string, running int) string {
+	if running > 1 {
+		return fmt.Sprintf("%s %d tools running.", label, running)
+	}
+	return label
+}
+
+func telegramActivityTiming(started time.Time, completed int) string {
+	elapsed := max(time.Second, time.Since(started).Truncate(time.Second))
+	line := fmt.Sprintf("%s elapsed", elapsed)
+	if completed == 1 {
+		return line + " / 1 tool step finished"
+	}
+	if completed > 1 {
+		return fmt.Sprintf("%s / %d tool steps finished", line, completed)
+	}
+	return line
 }
 
 func telegramToolProgressEvent(raw string) (id, label string, ok bool) {
@@ -598,12 +642,22 @@ func (p *telegramProgress) next() (telegramProgressStep, time.Time) {
 		return step, maxTime(p.earliest, step.since.Add(p.firstDelay))
 	}
 	if !p.shown && !p.ackAt.IsZero() && (p.heartbeatAt.IsZero() || p.ackAt.Before(p.heartbeatAt)) {
-		return telegramProgressStep{label: "Thinking..."}, p.ackAt
+		label := "Thinking..."
+		if p.live {
+			label = "Preparing a reply..."
+			if len(p.running) > 0 {
+				label = p.running[0].label
+			}
+		}
+		return telegramProgressStep{label: label}, p.ackAt
 	}
 	if !p.heartbeatAt.IsZero() && (p.shown || len(p.running) > 0) {
 		label := "Still working on your request."
 		if len(p.running) > 0 {
 			label = p.running[0].label
+		}
+		if p.live {
+			return telegramProgressStep{label: label}, p.heartbeatAt
 		}
 		elapsed := time.Since(p.startedAt).Truncate(time.Second)
 		return telegramProgressStep{label: fmt.Sprintf("%s Elapsed: %s.", label, elapsed)}, p.heartbeatAt
@@ -620,7 +674,7 @@ func maxTime(a, b time.Time) time.Time {
 
 // Call with p.mu held. A new milestone may move a pending heartbeat earlier.
 func (p *telegramProgress) schedule() {
-	if p.closed {
+	if p.closed || p.writing != nil {
 		return
 	}
 	_, at := p.next()
@@ -644,42 +698,59 @@ func (p *telegramProgress) recordUpdate() {
 
 func (p *telegramProgress) flush() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.timer = nil
 	if p.closed {
+		p.mu.Unlock()
 		return
 	}
 	step, at := p.next()
-	if at.IsZero() {
-		return
-	}
-	if time.Until(at) > 0 {
+	if at.IsZero() || time.Until(at) > 0 {
 		p.schedule()
+		p.mu.Unlock()
 		return
 	}
-	if err := p.write(step.label); err != nil {
-		// A failed progress request may have reached Telegram. Avoid reposting
-		// it or retrying an edit until the final answer is ready.
-		p.closed = true
-		return
-	}
-	p.shown = true
 	if step.label == p.stage {
 		p.stage = ""
 	}
 	if step.phase != "" {
 		p.shownLabels[step.label] = true
 	}
+	text := step.label
+	if p.live {
+		text = telegramActivityLine(text, len(p.running)) + "\n" + telegramActivityTiming(p.startedAt, p.completed)
+	}
+	written := make(chan struct{})
+	p.writing = written
+	p.mu.Unlock()
+
+	// Telegram I/O must not block tool callbacks or follow-up input.
+	err := p.write(text)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	close(written)
+	p.writing = nil
+	if err != nil {
+		// A failed progress request may already have reached Telegram.
+		p.closed = true
+		return
+	}
+	p.shown = true
 	p.recordUpdate()
 	p.schedule()
 }
 
 func (p *telegramProgress) finish() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.closed = true
 	if p.timer != nil {
 		p.timer.Stop()
+	}
+	written := p.writing
+	p.mu.Unlock()
+	// A final reply can now edit the status without being overwritten.
+	if written != nil {
+		<-written
 	}
 }
 
@@ -706,19 +777,26 @@ func telegramTaskStatus(s *AgentSession) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	turn := s.activeTurn
-	status := "Ready"
-	switch {
-	case turn != nil && turn.canceled:
-		status = "Canceling the current task"
-	case turn != nil && !turn.accepting:
-		status = "Finishing the current task"
-	case turn != nil && len(turn.pending) > 0:
-		status = "Working. Follow-up received."
-	case turn != nil:
-		status = "Working"
+	status := "Ready."
+	if turn != nil {
+		switch {
+		case turn.canceled:
+			status = "Canceling the current task."
+		case !turn.accepting:
+			status = "Finishing the current task."
+		case len(turn.pending) > 0:
+			status = "Follow-up received. Updating the task."
+		case len(turn.running) > 0:
+			status = telegramActivityLine(turn.running[0].label, len(turn.running))
+		case turn.completed > 0:
+			status = "Reviewing the results."
+		default:
+			status = "Preparing a reply."
+		}
+		status += "\n" + telegramActivityTiming(turn.startedAt, turn.completed)
 	}
 	if _, queued := s.turnMu.State(); queued > 0 {
-		status += fmt.Sprintf(". %d queued", queued)
+		status += fmt.Sprintf("\n%d queued", queued)
 	}
 	return status
 }
