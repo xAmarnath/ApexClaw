@@ -40,6 +40,8 @@ type Config struct {
 	DNS string
 }
 
+const defaultMaxIterations = 60
+
 var Cfg = Config{
 	TelegramAPIID:    0,
 	TelegramAPIHash:  "",
@@ -47,7 +49,7 @@ var Cfg = Config{
 	DefaultModel:     "GLM-4.7",
 	OwnerID:          "",
 	SudoIDs:          []string{},
-	MaxIterations:    20,
+	MaxIterations:    defaultMaxIterations,
 	WAOwnerID:        "",
 	WebPort:          ":8080",
 	WebLoginCode:     "123456",

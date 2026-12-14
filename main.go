@@ -2,12 +2,21 @@ package main
 
 import (
 	"log"
+	"net/http"
+	"os"
+	"time"
 
 	"apexclaw/core"
+	"apexclaw/model"
 	"apexclaw/server"
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--codebuddy-login" {
+		log.Print("[CODEBUDDY] Open http://127.0.0.1:8788/codebuddy to sign in")
+		srv := &http.Server{Addr: "127.0.0.1:8788", Handler: http.HandlerFunc(model.LoopbackCodeBuddyHandler), ReadHeaderTimeout: 10 * time.Second}
+		log.Fatal(srv.ListenAndServe())
+	}
 	core.RegisterBuiltinTools(core.GlobalRegistry)
 	core.StartConfigWatcher()
 	log.Printf("[TOOLS] loaded: %d", len(core.GlobalRegistry.List()))

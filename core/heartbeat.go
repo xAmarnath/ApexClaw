@@ -12,8 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/amarnathcjd/gogram/telegram"
 	"github.com/robfig/cron/v3"
+	"github.com/xAmarnath/gogram/telegram"
 )
 
 var persistDirty atomic.Bool
@@ -497,7 +497,7 @@ func fireHeartbeatTask(t ScheduledTask) {
 	if t.MessageID != 0 {
 		opts.ReplyID = int32(t.MessageID)
 	}
-	if _, err := heartbeatTGClient.SendMessage(t.TelegramID, reply, opts); err != nil {
+	if _, err := sendTelegramText(heartbeatTGClient, t.TelegramID, reply, opts); err != nil {
 		log.Printf("[HEARTBEAT] send error for task %q: %v", t.Label, err)
 	}
 }

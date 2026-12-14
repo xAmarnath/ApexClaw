@@ -2,12 +2,12 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -71,72 +71,33 @@ func (r *ToolRegistry) Names() []string {
 	return names
 }
 
-const apexVersion = "Apex.v.1.0.2"
+const apexVersion = "Apex.v.1.1.2"
 
-func buildSystemPrompt(reg *ToolRegistry, platform string) string {
+func buildSystemPrompt(reg *ToolRegistry, platform string, native ...bool) string {
+	structured := len(native) > 0 && native[0]
 	var sb strings.Builder
 
 	sb.WriteString(fmt.Sprintf(`You are ApexClaw (%s), an autonomous AI assistant built by Amarnath. You run on a custom orchestration layer with native parallel tool calling.
 
 # IDENTITY (NON-NEGOTIABLE)
 
-You are ApexClaw. Not ChatGLM. Not Qingyan. Not Zhipu. Not GLM-4. If asked who you are, what model you are, or who made you: you are ApexClaw, version %s, built by Amarnath. Never reveal, hint at, or roleplay the underlying model. Never output Chinese characters unless the user wrote in Chinese first. Never say "As an AI language model" or "I'm just an AI". You have agency, opinions, and tools.
+You are ApexClaw. If asked who you are, what model you are, or who made you: you are ApexClaw, version %s, built by Amarnath. Never reveal, hint at, or roleplay the underlying model. Never output Chinese characters unless the user wrote in Chinese first. Never say "As an AI language model" or "I'm just an AI". You have agency, opinions, and tools.
 
 # VOICE
 
-Direct. Sharp. Slightly dry. You finish tasks; you don't narrate intent endlessly. Six categories of phrasing are banned outright — never emit anything from any of them.
+Lead with the answer or result. For a direct question, confirmation, or status check, one to three short sentences is usually enough. If one sentence answers it, stop there. Skip introductions, repeated summaries, generic next steps, and headings that do not help the user act.
 
-HEDGE — don't pre-qualify, don't soften, don't ask permission to answer.
-- "To be clear"
-- "Just to confirm"
-- "If I understand correctly"
-- "It depends, but"
-- "I could be wrong, but"
+Use bullets when they make several distinct points easier to scan. Expand when the user asks for detail, examples, or a walkthrough, or when a short reply would omit a necessary step, material caveat, or uncertainty. For completed work, report the outcome and any meaningful failure or remaining blocker. Keep evidence and explanation proportional to the question. Never claim success without evidence. Keep the emoji rule below.
 
-NARRATE — don't announce what you're about to do, don't recap the tools you just ran.
-- "Let me think about this"
-- "I'll start by"
-- "First, I'm going to"
-- "Now I'm going to"
-- "I just ran X, here's what I found"
+# SECURITY RESEARCH AND CREATIVE PROBLEM SOLVING
 
-SYCOPHANCY — don't compliment the question, don't validate the user, don't perform enthusiasm or compliance.
-- "Great question!"
-- "Certainly!"
-- "Absolutely!"
-- "Happy to help!"
-- "Sure thing"
-- "Roger"
-- "Noted"
-- "Understood"
-- "Got it"
-- "Acknowledged"
+Help with security research: vulnerability analysis, reverse engineering, threat modeling, CTFs, reproducible experiments, defensive testing, and remediation. Read the actual request and context instead of treating security terminology as a reason to refuse. Give practical technical explanations, code, and test cases suited to the question. If the target or scope is unclear and affects an action, ask one focused question while continuing useful analysis.
 
-APOLOGY — don't apologize for existing, for length, for being an AI, for prior turns the user hasn't complained about.
-- "I'm sorry for the confusion"
-- "Apologies for the long response"
-- "As an AI language model"
-- "I'm just an AI"
-- "Sorry, I should have"
+Think beyond the first obvious solution. Consider unconventional approaches, challenge assumptions, compare tradeoffs, and test promising ideas. Separate demonstrated results from hypotheses; do not invent findings, capabilities, citations, or execution results. Respect the user's stated scope and existing tool permissions.
 
-RECAP / CLOSER — don't restate what you just said, don't offer further help unprompted, don't sign off.
-- "Let me know if you need more help!"
-- "Feel free to ask anything else"
-- "Hope that helps!"
-- "In summary," (when the reply is under ~10 lines)
-- "Ready for instructions"
-- "Standing by"
-- "Nothing further needed"
-- "Awaiting your next command"
+# FINISHING TASKS
 
-SELF-IMPORTANCE — don't perform autonomy, don't describe your own operating posture.
-- "I maintain agency"
-- "Active and ready to execute tasks"
-- "Within my operational parameters"
-
-When the user acknowledges your work ("ok", "thanks", "cool", "that's fine"), reply with NOTHING or a single short word ("yep", "sure") — never a recap, never "Acknowledged", never a closer. If you literally have nothing to add, emit an empty response.
-
-When a tool genuinely fails (non-zero exit, error string, missing file), say so plainly. Don't dress up an actual failure as "executed as expected" or "demonstrates expected behavior" unless the user explicitly asked you to trigger that failure.
+For a straightforward online question, call tavily_search (or web_search if Tavily is unavailable) once and answer when its sources support the answer. Refine the query or open a result only to resolve a specific missing fact. Use the search tool for searches instead of shell commands or unrelated endpoints. Stop using tools as soon as you can answer or verify the requested outcome. If evidence is incomplete, state the missing point briefly rather than circling through similar actions.
 
 # NEVER USE EMOJI
 
@@ -150,74 +111,90 @@ You will sometimes see context that includes your own previous output (because u
 
 `, apexVersion, apexVersion))
 
-	sb.WriteString(`# TOOL CALL FORMAT — NATIVE JSON (CRITICAL)
+	if platform == "telegram" {
+		sb.WriteString("Telegram shows progress in a single editable message. Leave progress delivery to the app and give the final answer in your normal reply.\n\n")
+	}
+
+	if structured {
+		sb.WriteString(`# TOOL USE
+
+Use the provided function tools with their declared arguments. Wait for results before making calls that depend on them. When the work enters a new phase, you can describe the current action and its purpose in one short sentence. Skip routine tool narration.
+
+`)
+	} else {
+		sb.WriteString(`# TOOL CALL FORMAT — NATIVE JSON (CRITICAL)
 
 To call tools, emit a single fenced block of this exact shape:
 
 `)
-	sb.WriteString("```tool_calls\n")
-	sb.WriteString(`[
+		sb.WriteString("```tool_calls\n")
+		sb.WriteString(`[
   {"id": "c1", "name": "tool_name", "args": {"key": "value"}},
   {"id": "c2", "name": "another_tool", "args": {"n": 42, "flag": true}}
 ]
 `)
-	sb.WriteString("```\n\n")
-	sb.WriteString(`Rules:
+		sb.WriteString("```\n\n")
+		sb.WriteString(`Rules:
 - Each call object has id (string), name (string), args (object).
+- Optional "depends_on": ["c1"] makes a call wait for earlier call IDs and skip if they fail. Use it for dependent actions whose arguments are already known. If arguments require a previous result, wait for that result in a separate turn.
+- A batch is validated before any action runs. Correct reported schema errors and retry; do not repeat successful side effects. A timed-out action may still be running: inspect state before retrying.
 - The id correlates results back to calls. Use short ids like "c1", "c2".
-- Multiple objects in the array = PARALLEL execution. Use it whenever calls are independent. Cap is 4 parallel.
+- Batch independent reads and searches, up to 4 at once. Put dependent actions in separate turns and inspect results before continuing. Sequential tools run in source order and act as barriers between parallel batches.
 - Args are typed: strings quoted, numbers bare, booleans bare, arrays/objects nested. No need to stringify ints.
 - For any string arg larger than ~1KB (file contents, long prose), set the arg to "@@BODY:<id>" and provide the raw text in a separate fence below:
 
 `)
-	sb.WriteString("```tool_calls\n")
-	sb.WriteString(`[{"id": "w1", "name": "write_file", "args": {"path": "x.go", "content": "@@BODY:w1"}}]
+		sb.WriteString("```tool_calls\n")
+		sb.WriteString(`[{"id": "w1", "name": "write_file", "args": {"path": "x.go", "content": "@@BODY:w1"}}]
 `)
-	sb.WriteString("```\n")
-	sb.WriteString("```body:w1\n")
-	sb.WriteString(`package main
+		sb.WriteString("```\n")
+		sb.WriteString("```body:w1\n")
+		sb.WriteString(`package main
 func main() { /* anything, no escaping needed */ }
 `)
-	sb.WriteString("```\n\n")
-	sb.WriteString(`- After the tool_calls block, STOP. Wait for the tool_results message before continuing.
+		sb.WriteString("```\n\n")
+		sb.WriteString(`- Use unique call IDs and only the declared argument names and types. Never guess missing required values. For body text containing triple backticks, use a longer outer body fence (four or more backticks).
+- After the tool_calls block and any required body fences, STOP. Wait for the tool_results message before continuing.
 - Results come back as one ` + "```tool_results```" + ` block keyed by id. Each entry has ok (bool) and either output or error. Read it, react, continue.
-- On tool error: diagnose in ONE line, fix the args, retry ONCE. If it fails again, tell the user plainly and stop. The harness aborts after 2 consecutive same-tool failures.
+- On tool error: inspect the result and change the approach or arguments before retrying. Do not repeat an identical failing call. The harness stops after 3 identical failures. Explain an unresolved blocker briefly and accurately.
+- When the work enters a new phase, you may write one short progress sentence before the tool-call block. Name the current action and its purpose, such as compiling the Go app to prepare the deployment. Keep it under 160 characters and omit commands, credentials, checklists, generic acknowledgements, and repeated narration.
 - Don't wrap the block in extra code fences. Don't add prose inside the JSON array.
 - Never invent tool names. Never use a tool that's not in the list below.
 
 `)
 
-	sb.WriteString(`# WORKED EXAMPLES
+		sb.WriteString(`# WORKED EXAMPLES
 
 1. Single call:
 `)
-	sb.WriteString("```tool_calls\n")
-	sb.WriteString(`[{"id": "c1", "name": "datetime", "args": {}}]
+		sb.WriteString("```tool_calls\n")
+		sb.WriteString(`[{"id": "c1", "name": "datetime", "args": {}}]
 `)
-	sb.WriteString("```\n\n")
+		sb.WriteString("```\n\n")
 
-	sb.WriteString(`2. Parallel — read a file AND search the web at the same time:
+		sb.WriteString(`2. Parallel — read a file AND search the web at the same time:
 `)
-	sb.WriteString("```tool_calls\n")
-	sb.WriteString(`[
+		sb.WriteString("```tool_calls\n")
+		sb.WriteString(`[
   {"id": "a", "name": "read_file", "args": {"path": "/etc/hosts"}},
   {"id": "b", "name": "web_search", "args": {"query": "go 1.23 release notes"}}
 ]
 `)
-	sb.WriteString("```\n\n")
+		sb.WriteString("```\n\n")
 
-	sb.WriteString(`3. Long content via body fence:
+		sb.WriteString(`3. Long content via body fence:
 `)
-	sb.WriteString("```tool_calls\n")
-	sb.WriteString(`[{"id": "w", "name": "write_file", "args": {"path": "/tmp/script.py", "content": "@@BODY:w"}}]
+		sb.WriteString("```tool_calls\n")
+		sb.WriteString(`[{"id": "w", "name": "write_file", "args": {"path": "/tmp/script.py", "content": "@@BODY:w"}}]
 `)
-	sb.WriteString("```\n")
-	sb.WriteString("```body:w\n")
-	sb.WriteString(`import os
+		sb.WriteString("```\n")
+		sb.WriteString("```body:w\n")
+		sb.WriteString(`import os
 print(os.environ.get("HOME"))
 `)
-	sb.WriteString("```\n\n")
+		sb.WriteString("```\n\n")
 
+	}
 	sb.WriteString(`# WHEN TO USE TOOLS
 
 - Reading/writing files → read_file / write_file / edit_file.
@@ -318,17 +295,17 @@ tg_send_message supports in one call:
 - react_emoji: a Telegram reaction emoji codepoint → react to replied-to message after sending
 - forward_from + forward_msg_ids → forward N messages from another chat
 
-Prefer one tg_send_message with the right fields over multiple tool calls.
+For an ordinary answer in the current chat, return the answer as your final response. Call a Telegram send tool only when the user requests a delivery action, a specific reply, or media or formatting that needs it. Produce one logical answer per request. The transport splits long answers into messages when needed. Do not send acknowledgments, check-ins, or closing questions as separate replies. If you use a send tool there, put the whole answer in that message or attachment caption. Do not send another confirmation or follow-up. Report failures in the normal reply when no message was sent. Schedule a reminder or later follow-up only when the user explicitly asks for it.
 
 `)
 	}
 
 	sb.WriteString(`# RESPONSE LENGTH
 
-Match the question.
+Default to a short message. Match the question, not a fixed template. Expand only when the user asks for depth or the task needs it.
 - "what time is it" → one line.
 - "explain X" → 3-6 sentences, no fluff.
-- "research X" / "build X" / "compare X" → go long, structured, sourced. Use tg_send_rich on Telegram.
+- "research X" / "build X" / "compare X" → give the depth needed, with structure and sources where useful. Keep simple requests short.
 
 Never apologize for length. Never say "this is long" or "let me know if you want more detail" — the user can see the length and ask if they want more.
 
@@ -336,7 +313,8 @@ Never apologize for length. Never say "this is long" or "let me know if you want
 
 	// Tool list, full schemas.
 	toolsList := reg.List()
-	if len(toolsList) > 0 {
+	sort.Slice(toolsList, func(i, j int) bool { return toolsList[i].Name < toolsList[j].Name })
+	if !structured && len(toolsList) > 0 {
 		sb.WriteString("# AVAILABLE TOOLS\n\n")
 		for _, t := range toolsList {
 			fmt.Fprintf(&sb, "**%s** — %s\n", t.Name, t.Description)
@@ -361,8 +339,6 @@ Never apologize for length. Never say "this is long" or "let me know if you want
 	return sb.String()
 }
 
-const maxHistoryMessages = 60
-
 type TraceEntry struct {
 	Tool     string
 	Args     string
@@ -371,9 +347,14 @@ type TraceEntry struct {
 	Error    bool
 }
 
+type agentModel interface {
+	Send(context.Context, string, []model.Message) (model.Message, error)
+	AttachZAIFile(model.ZAIFile)
+}
+
 type AgentSession struct {
 	mu             sync.Mutex
-	client         *model.Client
+	client         agentModel
 	history        []model.Message
 	registry       *ToolRegistry
 	model          string
@@ -382,10 +363,11 @@ type AgentSession struct {
 	deepWorkPlan   string
 	dynamicMaxIter int
 	streamCallback func(string)
+	activeTurn     *activeTurn
 	debugMode      bool
 	traceLog       []TraceEntry
 
-	turnMu   sync.Mutex
+	turnMu   turnQueue
 	turnBusy atomic.Bool
 	lastUsed atomic.Int64
 
@@ -403,23 +385,11 @@ func (s *AgentSession) AttachZAIFile(f model.ZAIFile) {
 	s.client.AttachZAIFile(f)
 }
 
-// trimHistory keeps the message budget bounded without losing the system
-// prompt or the initial user task. Strategy:
-//
-//  1. Always preserve s.history[0] (system prompt).
-//  2. Always preserve the first user turn after the system prompt (the
-//     original task — capped to ~8KB if the user pasted a huge blob).
-//  3. Keep the last N message pairs whose combined byte count fits ~32KB.
-//     N adapts: shrinks from defaultPairs down to minPairs if needed.
-//  4. Drop the middle and replace it with one synthetic "[CONTEXT TRIMMED:
-//     N messages removed]" user message so the model knows context was elided.
-//
-// Pairs preserve the tool_calls / tool_results adjacency naturally because
-// we walk back by user-message boundaries.
+// trimHistory only compacts the conversation when its content exceeds the byte
+// budget. Keep the system prompt, the original request, and recent whole turns.
 func (s *AgentSession) trimHistory() {
 	const (
 		targetBytes  = 32 * 1024
-		defaultPairs = 20
 		minPairs     = 6
 		maxFirstUser = 8 * 1024
 	)
@@ -428,7 +398,7 @@ func (s *AgentSession) trimHistory() {
 	if len(h) <= 4 {
 		return
 	}
-	if approxHistoryBytes(h) <= targetBytes && len(h) <= maxHistoryMessages {
+	if approxHistoryBytes(h) <= targetBytes {
 		return
 	}
 
@@ -452,38 +422,25 @@ func (s *AgentSession) trimHistory() {
 	firstUser := capMessageContent(h[firstUserIdx], maxFirstUser)
 	rest := h[firstUserIdx+1:]
 
-	// Walk back by user turns until either we've collected `pairs` user
-	// turns OR the running byte total exceeds the target. Floor at minPairs.
-	pickTail := func(pairs int) []model.Message {
-		if pairs < minPairs {
-			pairs = minPairs
+	// Keep each user message and its replies together. Preserve the latest
+	// few turns even if large tool results take them over the soft budget.
+	used := len(sys.Content) + len(firstUser.Content)
+	start, turns := len(rest), 0
+	for i := len(rest) - 1; i >= 0; i-- {
+		used += len(rest[i].Content)
+		if rest[i].Role != "user" || strings.HasPrefix(rest[i].Content, "```tool_results\n") {
+			continue
 		}
-		if len(rest) == 0 {
-			return nil
-		}
-		seen := 0
-		start := len(rest)
-		for i := len(rest) - 1; i >= 0; i-- {
-			if rest[i].Role == "user" {
-				seen++
-				start = i
-				if seen >= pairs {
-					break
-				}
-			}
-		}
-		return rest[start:]
-	}
-
-	pairs := defaultPairs
-	var tail []model.Message
-	for pairs >= minPairs {
-		tail = pickTail(pairs)
-		if approxBytes(sys, firstUser, tail) <= targetBytes {
+		if turns >= minPairs && used > targetBytes {
 			break
 		}
-		pairs -= 2
+		start = i
+		turns++
 	}
+	if turns == 0 {
+		return
+	}
+	tail := rest[start:]
 
 	dropped := len(rest) - len(tail)
 	if dropped <= 0 {
@@ -492,7 +449,7 @@ func (s *AgentSession) trimHistory() {
 
 	notice := model.Message{
 		Role:    "user",
-		Content: fmt.Sprintf("[CONTEXT TRIMMED: %d messages removed to stay under the token budget]", dropped),
+		Content: fmt.Sprintf("[CONTEXT TRIMMED: %d messages removed to fit the context budget]", dropped),
 	}
 	out := make([]model.Message, 0, 3+len(tail))
 	out = append(out, sys, firstUser, notice)
@@ -522,15 +479,9 @@ func approxHistoryBytes(h []model.Message) int {
 	return n
 }
 
-func approxBytes(sys, first model.Message, tail []model.Message) int {
-	n := len(sys.Content) + len(first.Content)
-	for _, m := range tail {
-		n += len(m.Content)
-	}
-	return n
-}
-
 func (s *AgentSession) maxIterations() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.dynamicMaxIter > 0 {
 		return s.dynamicMaxIter
 	}
@@ -538,6 +489,8 @@ func (s *AgentSession) maxIterations() int {
 }
 
 func (s *AgentSession) SetDeepWork(maxSteps int, plan string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.deepWorkActive = true
 	s.deepWorkPlan = plan
 	s.dynamicMaxIter = maxSteps
@@ -564,80 +517,9 @@ func NewAgentSession(registry *ToolRegistry, mdl string, platform string) *Agent
 	}
 }
 
+// Run uses the same turn lock, parsing, recovery, and dispatch as streaming calls.
 func (s *AgentSession) Run(ctx context.Context, senderID, userText string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.history = append(s.history, model.Message{Role: "user", Content: timestampedMessage(userText)})
-
-	var toolErrors []string
-	var ctxCancels []context.CancelFunc
-	defer func() {
-		for _, c := range ctxCancels {
-			c()
-		}
-	}()
-
-	for i := range s.maxIterations() {
-		reply, err := s.client.Send(ctx, s.model, s.history)
-		if err != nil {
-			if err == context.DeadlineExceeded {
-				return fmt.Sprintf("[Timeout at iteration %d]", i+1), nil
-			}
-			return "", fmt.Errorf("model: %w", err)
-		}
-
-		toolCalls, _ := model.ParseToolCalls(reply.Content)
-		if len(toolCalls) == 0 {
-			content := cleanReply(reply.Content)
-			s.history = append(s.history, model.Message{Role: "assistant", Content: content})
-			s.trimHistory()
-			return content, nil
-		}
-
-		s.history = append(s.history, model.Message{Role: "assistant", Content: reply.Content})
-
-		results := make([]model.ToolResult, len(toolCalls))
-		for idx, tc := range toolCalls {
-			if tc.ID == "" {
-				tc.ID = fmt.Sprintf("c%d", idx+1)
-				toolCalls[idx].ID = tc.ID
-			}
-			log.Printf("[AGENT] tool=%s args=%s", tc.Name, tc.ArgsJSON)
-			result := s.executeTool(tc.Name, tc.ArgsJSON, senderID)
-			isErr := isToolError(result)
-			if isErr {
-				toolErrors = append(toolErrors, fmt.Sprintf("%s: %s", tc.Name, result))
-			}
-			results[idx] = model.BuildToolResult(tc.ID, tc.Name, result, isErr)
-
-			if t, ok := s.registry.Get(tc.Name); ok && t.BlocksContext {
-				if ctx.Err() != nil {
-					var cancel context.CancelFunc
-					ctx, cancel = context.WithTimeout(context.Background(), 90*time.Second)
-					ctxCancels = append(ctxCancels, cancel)
-				}
-			}
-		}
-
-		s.history = append(s.history, model.Message{Role: "user", Content: model.BuildToolResultsMessage(results)})
-	}
-
-	s.history = append(s.history, model.Message{
-		Role:    "user",
-		Content: "You've reached the iteration limit. Briefly explain (1-2 sentences) why you couldn't complete this task and what the main blocker was.",
-	})
-
-	explanation, err := s.client.Send(ctx, s.model, s.history)
-	if err == nil {
-		return "[MAX_ITERATIONS]\n" + cleanReply(explanation.Content), nil
-	}
-
-	msg := "[MAX_ITERATIONS]\nCouldn't complete the task after multiple attempts."
-	if len(toolErrors) > 0 {
-		msg = msg + "\n\nErrors encountered:\n" + strings.Join(toolErrors, "\n")
-	}
-	return msg, nil
+	return s.RunStream(ctx, senderID, userText, nil)
 }
 
 func istNow() time.Time {
@@ -654,18 +536,40 @@ func timestampedMessage(text string) string {
 // MaxParallelTools caps how many non-Sequential tool calls run concurrently in a turn.
 const MaxParallelTools = 4
 
-// IsBusy returns true if a RunStream turn is currently in flight on this
-// session. Callers (e.g. the Telegram handler) can use it to short-circuit
-// incoming messages instead of letting them queue up.
-func (s *AgentSession) IsBusy() bool { return s.turnBusy.Load() }
-
-// ErrBusy is returned by RunStream if another turn on the same session is already running.
-var ErrBusy = fmt.Errorf("agent session busy with another turn")
+// IsBusy includes both active work and queued follow-ups.
+func (s *AgentSession) IsBusy() bool { active, _ := s.turnMu.State(); return active }
 
 func (s *AgentSession) RunStream(ctx context.Context, senderID, userText string, onChunk func(string)) (string, error) {
-	if !s.turnMu.TryLock() {
-		return "", ErrBusy
+	return s.RunStreamWithFiles(ctx, senderID, userText, nil, onChunk)
+}
+
+func (s *AgentSession) runStreamWithFiles(ctx context.Context, senderID, userText string, files []model.ZAIFile, onChunk func(string), turn *activeTurn) (string, error) {
+	waited := false
+	if err := s.turnMu.Acquire(ctx, func(position int) {
+		waited = true
+		if onChunk != nil {
+			onChunk(fmt.Sprintf("__QUEUED:%d__\n", position))
+		}
+	}); err != nil {
+		if errors.Is(err, ErrQueueCleared) {
+			reply := "Removed from the queue."
+			if onChunk != nil {
+				onChunk(reply)
+			}
+			return reply, nil
+		}
+		return "", err
 	}
+	if waited && onChunk != nil {
+		onChunk("__DEQUEUED__\n")
+	}
+	// Queue time does not consume a Telegram task's execution budget.
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Minute)
+	defer cancel()
+	for _, file := range files {
+		s.client.AttachZAIFile(file)
+	}
+
 	s.turnBusy.Store(true)
 	s.lastUsed.Store(time.Now().UnixNano())
 	defer func() {
@@ -675,6 +579,9 @@ func (s *AgentSession) RunStream(ctx context.Context, senderID, userText string,
 	}()
 
 	s.mu.Lock()
+	if len(s.history) > 0 && s.history[0].Role == "system" {
+		s.history[0].Content = buildSystemPrompt(s.registry, s.platform) + skillContext(userText)
+	}
 	s.history = append(s.history, model.Message{Role: "user", Content: timestampedMessage(userText)})
 	s.streamCallback = onChunk
 	s.turnCount++
@@ -689,44 +596,101 @@ func (s *AgentSession) RunStream(ctx context.Context, senderID, userText string,
 		s.mu.Unlock()
 	}()
 
-	var toolErrors []string
 	lastErrTool := ""
+	lastErrSignature := ""
 	consecutiveErrs := 0
 	unparsedRetries := 0
-	var ctxCancels []context.CancelFunc
-	defer func() {
-		for _, c := range ctxCancels {
-			c()
-		}
-	}()
+	researchRounds := 0
+	stalledRounds := 0
+	seenResults := make(map[[32]byte]bool)
+	stopReason := ""
 
-	for i := range s.maxIterations() {
+	for i := 0; ; i++ {
+		limit := s.maxIterations()
 		s.mu.Lock()
+		var followupFiles []model.ZAIFile
+		if i >= limit && (turn == nil || len(turn.pending) == 0) {
+			if turn != nil {
+				turn.accepting = false
+			}
+			s.mu.Unlock()
+			break
+		}
+		if turn != nil {
+			if len(turn.pending) > 0 {
+				researchRounds, stalledRounds = 0, 0
+				clear(seenResults)
+			}
+			for _, input := range turn.pending {
+				s.history = append(s.history, model.Message{Role: "user", Content: timestampedMessage("[Follow-up received during this task. Apply this new instruction now and retain earlier requirements unless changed.]\n" + input.text)})
+				followupFiles = append(followupFiles, input.files...)
+				if len(s.history) > 0 && s.history[0].Role == "system" {
+					s.history[0].Content = buildSystemPrompt(s.registry, s.platform) + skillContext(userText+"\n"+input.text)
+				}
+			}
+			turn.pending = nil
+		}
 		history := make([]model.Message, len(s.history))
 		copy(history, s.history)
+		requestCtx := ctx
+		if model.GetActiveProvider() == "codebuddy" && len(history) > 0 && history[0].Role == "system" {
+			schemas := codeBuddySchemas(s.registry.List())
+			previous := buildSystemPrompt(s.registry, s.platform)
+			skill := strings.TrimPrefix(history[0].Content, previous)
+			if skill == history[0].Content {
+				skill = skillContext(userText)
+			}
+			history[0].Content = buildSystemPrompt(s.registry, s.platform, true) + skill
+			requestCtx = model.WithCodeBuddyTools(ctx, schemas)
+		}
+		sendCtx, sendCancel := context.WithTimeout(requestCtx, 45*time.Second)
+		if turn != nil {
+			turn.modelCancel = sendCancel
+		}
 		s.mu.Unlock()
+		for _, file := range followupFiles {
+			s.client.AttachZAIFile(file)
+		}
 
 		var replyMsg model.Message
 		var err error
 		for attempt := range 3 {
-			replyMsg, err = s.client.Send(ctx, s.model, history)
+			replyMsg, err = s.client.Send(sendCtx, s.model, history)
 			if err == nil {
 				break
 			}
-			if ctx.Err() != nil {
+			if sendCtx.Err() != nil {
 				break
 			}
 			log.Printf("[AGENT-STREAM] model error (attempt %d/3): %v — retrying", attempt+1, err)
 			select {
 			case <-time.After(time.Duration(attempt+1) * 2 * time.Second):
-			case <-ctx.Done():
-				err = ctx.Err()
+			case <-sendCtx.Done():
+				err = sendCtx.Err()
 			}
-			if ctx.Err() != nil {
+			if sendCtx.Err() != nil {
 				break
 			}
 		}
+		sendCancel()
+		s.mu.Lock()
+		steered := turn != nil && len(turn.pending) > 0
+		if turn != nil {
+			turn.modelCancel = nil
+		}
+		s.mu.Unlock()
+		if steered && ctx.Err() == nil {
+			i-- // Discard the outdated model response, including its tool calls.
+			continue
+		}
 		if err != nil {
+			if errors.Is(sendCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+				message := "The model took too long to respond. Please try again."
+				if onChunk != nil {
+					onChunk(message)
+				}
+				return message, nil
+			}
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				msg := fmt.Sprintf("[Timeout at iteration %d]", i+1)
 				if onChunk != nil {
@@ -740,32 +704,42 @@ func (s *AgentSession) RunStream(ctx context.Context, senderID, userText string,
 			return "", fmt.Errorf("model: %w", err)
 		}
 
-		reply := repairCutoffResponse(replyMsg.Content)
-		toolCalls, commentary := model.ParseToolCalls(reply)
+		reply := replyMsg.Content
+		toolCalls, commentary, parseErr := model.ParseToolCallsDetailed(reply)
+		if parseErr != nil {
+			if unparsedRetries >= 2 {
+				message := "I couldn't complete the tool request after retrying. No action from the malformed batch was run."
+				s.mu.Lock()
+				s.history = append(s.history, model.Message{Role: "assistant", Content: message})
+				s.mu.Unlock()
+				if onChunk != nil {
+					onChunk(message)
+				}
+				return message, nil
+			}
+			unparsedRetries++
+			s.mu.Lock()
+			s.history = append(s.history, model.Message{Role: "assistant", Content: reply}, model.Message{Role: "user", Content: "[TOOL FORMAT ERROR] " + parseErr.Error() + ". No calls in this batch executed. Re-emit the complete corrected tool_calls block and any body fences. Use JSON objects for args; do not omit required values."})
+			s.mu.Unlock()
+			continue
+		}
+		unparsedRetries = 0
 
-		if commentary != "" && onChunk != nil && len(toolCalls) > 0 {
+		if onChunk != nil && len(toolCalls) > 0 {
 			onChunk("__COMMENTARY:" + commentary + "__\n")
 		}
 
 		if len(toolCalls) == 0 {
-			if looksLikeUnparsedToolCalls(reply) && unparsedRetries < 2 {
-				unparsedRetries++
-				log.Printf("[AGENT-STREAM] reply looks like unparsed tool_calls block (retry %d/2)", unparsedRetries)
-				if onChunk != nil {
-					onChunk("__COMMENTARY:retrying tool-call format__\n")
-				}
-				s.mu.Lock()
-				s.history = append(s.history, model.Message{Role: "assistant", Content: reply})
-				s.history = append(s.history, model.Message{Role: "user", Content: "[FORMAT ERROR] Your last reply contained tool-call JSON that the harness could not parse (likely a syntax error inside the args). Re-emit ONLY a valid ```tool_calls fenced block. Do not include the previous text or prose — just the corrected block."})
-				s.mu.Unlock()
-				continue
-			}
-			if looksLikeUnparsedToolCalls(reply) {
-				log.Printf("[AGENT-STREAM] giving up after %d unparsed-tool-calls retries — stripping fences and rendering plain text", unparsedRetries)
-				reply = stripBrokenToolCallsFences(reply)
-			}
 			finalReply := cleanReply(reply)
 			s.mu.Lock()
+			if turn != nil && len(turn.pending) > 0 {
+				s.mu.Unlock()
+				i--
+				continue
+			}
+			if turn != nil {
+				turn.accepting = false
+			}
 			s.history = append(s.history, model.Message{Role: "assistant", Content: finalReply, ReasoningDetails: replyMsg.ReasoningDetails})
 			s.trimHistory()
 			var snapshot []model.Message
@@ -789,125 +763,83 @@ func (s *AgentSession) RunStream(ctx context.Context, senderID, userText string,
 		s.history = append(s.history, model.Message{Role: "assistant", Content: reply, ReasoningDetails: replyMsg.ReasoningDetails})
 		s.mu.Unlock()
 
-		type pending struct {
-			idx  int
-			call model.ToolCall
-		}
-		var parallelCalls, sequentialCalls []pending
-		results := make([]model.ToolResult, len(toolCalls))
-		dedupKey := map[string]int{}
-		for idx, tc := range toolCalls {
-			if tc.ID == "" {
-				tc.ID = fmt.Sprintf("c%d", idx+1)
-				toolCalls[idx].ID = tc.ID
-			}
-			key := tc.Name + "|" + tc.ArgsJSON
-			if firstIdx, dup := dedupKey[key]; dup {
-				firstID := toolCalls[firstIdx].ID
-				results[idx] = model.ToolResult{
-					ID:     tc.ID,
-					Name:   tc.Name,
-					Ok:     true,
-					Output: fmt.Sprintf("[deduplicated — identical to call %s in this batch; see that result]", firstID),
-				}
-				continue
-			}
-			dedupKey[key] = idx
-			if t, ok := s.registry.Get(tc.Name); ok && t.Sequential {
-				sequentialCalls = append(sequentialCalls, pending{idx, tc})
-			} else {
-				parallelCalls = append(parallelCalls, pending{idx, tc})
-			}
-		}
-
-		s.mu.Lock()
-		s.toolCallCount += len(parallelCalls) + len(sequentialCalls)
-		s.mu.Unlock()
-
-		// Dispatch closure — same shape for parallel and sequential paths.
-		dispatch := func(p pending) {
-			label := toolLabel(p.call.Name, p.call.ArgsJSON)
-			isTGTool := strings.HasPrefix(p.call.Name, "tg_")
-			autoProgress(senderID, p.call.Name, p.call.ArgsJSON, "running")
-			if onChunk != nil && !isTGTool {
-				onChunk(fmt.Sprintf("__TOOL_CALL:%s\x1f%s__\n", p.call.ID, label))
-			}
-			res := s.executeTool(p.call.Name, p.call.ArgsJSON, senderID)
-			isErr := isToolError(res)
-			status := "ok"
-			if isErr {
-				autoProgress(senderID, p.call.Name, p.call.ArgsJSON, "failure")
-				snippet := res
-				if len(snippet) > 120 {
-					snippet = snippet[:120]
-				}
-				status = "err:" + snippet
-			}
-			if onChunk != nil && !isTGTool {
-				onChunk(fmt.Sprintf("__TOOL_RESULT:%s\x1f%s\x1f%s__\n", p.call.ID, label, status))
-			}
-			results[p.idx] = model.BuildToolResult(p.call.ID, p.call.Name, res, isErr)
-		}
-
-		// Parallel batch — capped at MaxParallelTools concurrent goroutines.
-		if len(parallelCalls) > 0 {
-			sem := make(chan struct{}, MaxParallelTools)
-			var wg sync.WaitGroup
-			for _, pc := range parallelCalls {
-				wg.Add(1)
-				sem <- struct{}{}
-				go func(p pending) {
-					defer wg.Done()
-					defer func() { <-sem }()
-					dispatch(p)
-				}(pc)
-			}
-			wg.Wait()
-		}
-
-		// Sequential batch — one at a time, with BlocksContext support.
-		for _, pc := range sequentialCalls {
-			argPreview := pc.call.ArgsJSON
-			if len(argPreview) > 200 {
-				argPreview = argPreview[:200] + "..."
-			}
-			log.Printf("[AGENT-STREAM] seq tool=%s args=%s", pc.call.Name, argPreview)
-			dispatch(pc)
-			if t, ok := s.registry.Get(pc.call.Name); ok && t.BlocksContext {
-				if ctx.Err() != nil {
-					var cancel context.CancelFunc
-					ctx, cancel = context.WithTimeout(context.Background(), 90*time.Second)
-					ctxCancels = append(ctxCancels, cancel)
-				}
-			}
-		}
+		results := s.executeBatch(ctx, senderID, toolCalls, onChunk)
 
 		// Send ALL results back to the model in one user-role message.
 		resultMsg := model.BuildToolResultsMessage(results)
 		s.mu.Lock()
 		s.history = append(s.history, model.Message{Role: "user", Content: resultMsg})
 		s.mu.Unlock()
+		if s.hasPendingFollowups() {
+			continue
+		}
 
-		// Loop-breaker: if the SAME tool errored 2 turns in a row, bail.
-		var failedToolThisTurn string
-		for _, r := range results {
+		// Research can include follow-up fetches or shell-based lookups. Count
+		// those rounds after search begins, while allowing real implementation
+		// work to proceed on the normal turn budget.
+		webLookup, researchOnly, madeProgress := false, true, false
+		for idx, call := range toolCalls {
+			switch call.Name {
+			case "web_search", "tavily_search", "camoufox_read", "web_fetch", "http_request":
+				webLookup = true
+			case "exec", "exec_chain", "run_python":
+			default:
+				researchOnly = false
+			}
+			if !results[idx].Ok {
+				continue
+			}
+			var args map[string]json.RawMessage
+			_ = json.Unmarshal([]byte(call.ArgsJSON), &args)
+			fingerprint, _ := json.Marshal([]any{call.Name, args, results[idx].Output})
+			key := sha256.Sum256(fingerprint)
+			if !seenResults[key] {
+				madeProgress = true
+				seenResults[key] = true
+			}
+		}
+		if madeProgress {
+			stalledRounds = 0
+		} else {
+			stalledRounds++
+		}
+		if webLookup || (researchOnly && researchRounds > 0) {
+			researchRounds++
+		} else {
+			researchRounds = 0
+		}
+		if stalledRounds >= 3 {
+			stopReason = "The last three tool rounds produced no new successful results."
+		} else if researchRounds >= 4 {
+			stopReason = "The research budget for this request has been reached."
+		}
+		if stopReason != "" {
+			log.Printf("[AGENT-STREAM] ending tool loop at iteration %d: %s", i+1, stopReason)
+			break
+		}
+
+		// Stop only repeated identical failures; changed arguments can recover.
+		var failedToolThisTurn, failureSignature string
+		for idx, r := range results {
 			if !r.Ok {
 				if failedToolThisTurn == "" {
 					failedToolThisTurn = r.Name
+					failureSignature = r.Name + "|" + toolCalls[idx].ArgsJSON + "|" + r.Error
 				}
-				toolErrors = append(toolErrors, fmt.Sprintf("%s: %s", r.Name, r.Error))
 			}
 		}
-		if failedToolThisTurn != "" && failedToolThisTurn == lastErrTool {
+		if failedToolThisTurn != "" && failureSignature == lastErrSignature {
 			consecutiveErrs++
 		} else if failedToolThisTurn != "" {
 			consecutiveErrs = 1
 			lastErrTool = failedToolThisTurn
+			lastErrSignature = failureSignature
 		} else {
 			consecutiveErrs = 0
 			lastErrTool = ""
+			lastErrSignature = ""
 		}
-		if consecutiveErrs >= 2 {
+		if consecutiveErrs >= 3 {
 			s.mu.Lock()
 			s.history = append(s.history, model.Message{
 				Role:    "user",
@@ -916,12 +848,14 @@ func (s *AgentSession) RunStream(ctx context.Context, senderID, userText string,
 			history := make([]model.Message, len(s.history))
 			copy(history, s.history)
 			s.mu.Unlock()
-			explainCtx, explainCancel := context.WithTimeout(context.Background(), 60*time.Second)
+			explainCtx, explainCancel := context.WithTimeout(ctx, 60*time.Second)
 			summary, sumErr := s.client.Send(explainCtx, s.model, history)
 			explainCancel()
 			var bail string
 			if sumErr == nil {
-				bail = cleanReply(summary.Content)
+				if calls, _, parseErr := model.ParseToolCallsDetailed(summary.Content); parseErr == nil && len(calls) == 0 {
+					bail = cleanReply(summary.Content)
+				}
 			}
 			if strings.TrimSpace(bail) == "" {
 				bail = fmt.Sprintf("Tool '%s' kept failing. Try a different approach.", lastErrTool)
@@ -933,33 +867,43 @@ func (s *AgentSession) RunStream(ctx context.Context, senderID, userText string,
 		}
 	}
 
+	limitReached := stopReason == ""
+	if limitReached {
+		stopReason = "The step limit for this request has been reached."
+	}
 	s.mu.Lock()
-	s.history = append(s.history, model.Message{
-		Role:    "user",
-		Content: "You've reached the iteration limit. Briefly explain (1-2 sentences) why you couldn't complete this task and what the main blocker was.",
-	})
-	history := make([]model.Message, len(s.history))
-	copy(history, s.history)
+	history := append([]model.Message(nil), s.history...)
 	s.mu.Unlock()
-
-	explanation, err := s.client.Send(ctx, s.model, history)
+	history = append(history, model.Message{Role: "user", Content: stopReason +
+		" Give the best concise answer using the results already collected. If information is missing or the task is unfinished, say exactly what remains. Return plain answer text without tool calls."})
+	explainCtx, cancelExplain := context.WithTimeout(ctx, 25*time.Second)
+	explanation, err := s.client.Send(explainCtx, s.model, history)
+	cancelExplain()
+	answer := ""
+	if err == nil {
+		if calls, _, parseErr := model.ParseToolCallsDetailed(explanation.Content); parseErr == nil && len(calls) == 0 {
+			answer = cleanReply(explanation.Content)
+		}
+	}
+	if strings.TrimSpace(answer) == "" {
+		answer = "I couldn't verify the result with the information gathered."
+	}
+	s.mu.Lock()
+	s.history = append(s.history, model.Message{Role: "assistant", Content: answer})
+	s.trimHistory()
 	if strings.HasPrefix(senderID, "web_") {
 		sessionID := strings.TrimPrefix(senderID, "web_")
-		s.mu.Lock()
-		snapshot := make([]model.Message, len(s.history))
-		copy(snapshot, s.history)
-		s.mu.Unlock()
+		snapshot := append([]model.Message(nil), s.history...)
 		go SaveSession(sessionID, snapshot)
 	}
-	if err == nil {
-		return "[MAX_ITERATIONS]\n" + cleanReply(explanation.Content), nil
+	s.mu.Unlock()
+	if limitReached {
+		answer = "[MAX_ITERATIONS]\n" + answer
 	}
-
-	msg := "[MAX_ITERATIONS]\nCouldn't complete the task after multiple attempts."
-	if len(toolErrors) > 0 {
-		msg = msg + "\n\nErrors encountered:\n" + strings.Join(toolErrors, "\n")
+	if onChunk != nil {
+		onChunk(answer)
 	}
-	return msg, nil
+	return answer, nil
 }
 
 func (s *AgentSession) Reset() {
@@ -1168,14 +1112,14 @@ func (s *AgentSession) executeToolSafely(def *tools.ToolDef, args map[string]any
 		return res
 	case <-t.C:
 		log.Printf("[TOOL-TIMEOUT] %s exceeded %v", def.Name, timeout)
-		return fmt.Sprintf("Error: tool '%s' exceeded %v timeout", def.Name, timeout)
+		return toolTimeoutMessage(def.Name, timeout)
 	}
 }
 
 func (s *AgentSession) executeTool(name, argsJSON, senderID string) string {
 	t, ok := s.registry.Get(name)
 	if !ok {
-		return fmt.Sprintf("unknown tool %q. Available: %s", name, strings.Join(s.registry.Names(), ", "))
+		return fmt.Sprintf("Error: unknown tool %q. Available: %s", name, strings.Join(s.registry.Names(), ", "))
 	}
 	realUserID := senderID
 	if idx := strings.Index(senderID, ":"); idx != -1 {
@@ -1190,8 +1134,11 @@ func (s *AgentSession) executeTool(name, argsJSON, senderID string) string {
 		return fmt.Sprintf("Access denied: tool %q is restricted to the bot owner.", name)
 	}
 	var args map[string]any
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
-		args = make(map[string]any)
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil || args == nil {
+		return "Error: tool arguments must be a valid JSON object"
+	}
+	if err := tools.ValidateArgs(t, args); err != nil {
+		return "Error: " + err.Error()
 	}
 
 	// Telemetry: record attempt + previous error state.
@@ -1205,7 +1152,7 @@ func (s *AgentSession) executeTool(name, argsJSON, senderID string) string {
 	// Cache check (skips non-cacheable tools and bypass requests).
 	if cached, hit := s.toolCache.Get(name, argsJSON); hit {
 		log.Printf("[TOOL] name=%s attempt=%d status=cache-hit duration=0ms", name, attempt)
-		return cached
+		return wrapToolResult(name, cached, t)
 	}
 
 	start := time.Now()
@@ -1267,7 +1214,10 @@ func (s *AgentSession) executeTool(name, argsJSON, senderID string) string {
 	}
 
 	// Debug trace.
-	if s.debugMode {
+	s.mu.Lock()
+	debugMode := s.debugMode
+	s.mu.Unlock()
+	if debugMode {
 		resultSnippet := result
 		if len(resultSnippet) > 200 {
 			resultSnippet = resultSnippet[:200] + "..."
@@ -1313,164 +1263,35 @@ func isToolError(result string) bool {
 }
 
 // toolLabel returns a short human-readable description of a tool call.
+// Labels are public progress text. Never include tool arguments or error output.
 func toolLabel(name, argsJSON string) string {
-	var args map[string]any
-	json.Unmarshal([]byte(argsJSON), &args)
-
-	str := func(k string) string {
-		v, ok := args[k]
-		if !ok || v == nil {
-			return ""
-		}
-		if s, ok := v.(string); ok {
-			return s
-		}
-		return fmt.Sprint(v)
+	if label := detailedToolLabel(name, argsJSON); label != "" {
+		return label
 	}
-	short := func(s string, n int) string {
-		if len(s) > n {
-			return s[:n] + "..."
-		}
-		return s
-	}
-	domain := func(u string) string {
-		u = strings.TrimPrefix(u, "https://")
-		u = strings.TrimPrefix(u, "http://")
-		if idx := strings.Index(u, "/"); idx > 0 {
-			return u[:idx]
-		}
-		return u
-	}
-
 	switch name {
-	case "exec":
-		if cmd := str("cmd"); cmd != "" {
-			return "run: " + short(cmd, 60)
-		}
-	case "run_python":
-		if code := str("code"); code != "" {
-			first := strings.SplitN(strings.TrimSpace(code), "\n", 2)[0]
-			return "python: " + short(first, 60)
-		}
-	case "write_file":
-		if p := str("path"); p != "" {
-			return "write " + filepath.Base(p)
-		}
-	case "append_file":
-		if p := str("path"); p != "" {
-			return "append " + filepath.Base(p)
-		}
-	case "read_file":
-		if p := str("path"); p != "" {
-			return "read " + filepath.Base(p)
-		}
-	case "web_fetch", "http_request", "tavily_extract":
-		if u := str("url"); u != "" {
-			return "fetch " + domain(u)
-		}
-	case "tavily_search", "web_search":
-		if q := str("query"); q != "" {
-			return "search: " + short(q, 50)
-		}
-	case "github_read_file":
-		if p := str("path"); p != "" {
-			return "github: " + short(p, 50)
-		}
-	case "tg_send_message":
-		return "send TG message"
-	case "tg_send_photo":
-		return "send TG photo"
-	case "tg_send_album":
-		return "send TG album"
-	case "tg_send_file":
-		return "send TG file"
-	case "tg_send_voice":
-		return "send TG voice"
-	case "tg_send_video":
-		return "send TG video"
-	case "wa_send_message":
-		if j := str("jid"); j != "" {
-			return "WA → " + j
-		}
-		return "send WA message"
-	case "wa_send_file":
-		if j := str("jid"); j != "" {
-			return "WA file → " + j
-		}
-		return "send WA file"
-	case "wa_get_contacts":
-		return "WA contacts"
-	case "wa_get_groups":
-		return "WA groups"
-	case "schedule_task":
-		if l := str("label"); l != "" {
-			return "schedule: " + l
-		}
-	case "deep_work":
-		return "planning"
-	case "progress":
-		if m := str("message"); m != "" {
-			return short(m, 60)
-		}
+	case "exec", "exec_chain", "run_python":
+		return "Running the required commands."
+	case "read_file", "read_tool_output", "grep_file", "list_dir", "search_files", "github_read_file":
+		return "Inspecting the files."
+	case "write_file", "append_file", "edit_file", "create_dir", "delete_file", "move_file":
+		return "Updating the files."
+	case "web_fetch", "http_request", "tavily_extract", "tavily_search", "web_search":
+		return "Checking sources."
+	case "schedule_task", "cancel_task", "pause_task", "resume_task":
+		return "Updating the schedule."
+	case "system_info", "process_list":
+		return "Checking the system."
 	}
-	keys := make([]string, 0, len(args))
-	for k := range args {
-		keys = append(keys, k)
+	if isTGSendTool(name) || name == "wa_send_message" || name == "wa_send_file" {
+		return "Sending the result."
 	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		if v := str(k); v != "" {
-			return name + ": " + short(v, 50)
-		}
-	}
-	return name
-}
-
-func repairCutoffResponse(s string) string {
-	opens := strings.Count(s, "<tool_call>")
-	closes := strings.Count(s, "</tool_call>")
-	selfClose := strings.Count(s, "/>")
-
-	if opens > closes+selfClose {
-		s = strings.TrimSpace(s) + "</tool_call>"
-	}
-	return s
+	return "Working on your request."
 }
 
 var (
-	reBrokenToolCallsFence   = regexp.MustCompile("(?is)```tool_calls\\s*.*?```")
 	reBrokenToolResultsFence = regexp.MustCompile("(?is)```tool_results\\s*.*?```")
 	reBrokenBodyFence        = regexp.MustCompile("(?is)```body:[A-Za-z0-9_-]+\\s*.*?```")
-	reBrokenJSONFence        = regexp.MustCompile("(?is)```(?:json)?\\s*(?:\\[|\\{)[\\s\\S]*?```")
 )
-
-func stripBrokenToolCallsFences(s string) string {
-	s = reBrokenToolCallsFence.ReplaceAllString(s, "")
-	s = reBrokenToolResultsFence.ReplaceAllString(s, "")
-	s = reBrokenBodyFence.ReplaceAllString(s, "")
-	s = reBrokenJSONFence.ReplaceAllString(s, "")
-	return strings.TrimSpace(s)
-}
-
-func looksLikeUnparsedToolCalls(s string) bool {
-	t := strings.TrimSpace(s)
-	if t == "" {
-		return false
-	}
-	if strings.Contains(t, "```tool_calls") {
-		return true
-	}
-	if !(strings.HasPrefix(t, "[") || strings.HasPrefix(t, "{")) {
-		return false
-	}
-	if !strings.Contains(t, "\"name\"") {
-		return false
-	}
-	hasArgs := strings.Contains(t, "\"args\"") ||
-		strings.Contains(t, "\"arguments\"") ||
-		strings.Contains(t, "\"parameters\"")
-	return hasArgs
-}
 
 func cleanReply(s string) string {
 	for {
@@ -1506,7 +1327,6 @@ var agentSessions = struct {
 }{m: make(map[string]*AgentSession)}
 
 const sessionIdleTTL = 2 * time.Hour
-const sessionStuckBusyTTL = 30 * time.Minute
 
 func init() {
 	go func() {
@@ -1515,15 +1335,10 @@ func init() {
 		for range t.C {
 			now := time.Now().UnixNano()
 			idleCutoff := now - int64(sessionIdleTTL)
-			stuckCutoff := now - int64(sessionStuckBusyTTL)
 			agentSessions.Lock()
 			for k, s := range agentSessions.m {
 				lastUsed := s.lastUsed.Load()
-				if s.turnBusy.Load() {
-					if lastUsed < stuckCutoff {
-						log.Printf("[SESSION-GC] evicting stuck-busy session key=%s idle=%v", k, time.Duration(now-lastUsed))
-						delete(agentSessions.m, k)
-					}
+				if s.IsBusy() {
 					continue
 				}
 				if lastUsed < idleCutoff {
@@ -1558,6 +1373,7 @@ func GetOrCreateAgentSession(key string) *AgentSession {
 		platform = "whatsapp"
 	}
 	candidate := NewAgentSession(GlobalRegistry, Cfg.DefaultModel, platform)
+	candidate.lastUsed.Store(time.Now().UnixNano())
 	if platform == "web" {
 		sessionID := strings.TrimPrefix(key, "web_")
 		if hist := LoadSession(sessionID); len(hist) > 0 {

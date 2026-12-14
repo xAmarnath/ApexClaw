@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/amarnathcjd/gogram/telegram"
+	"github.com/xAmarnath/gogram/telegram"
 )
 
 // === Function Pointers (wired in core/register.go) ===
@@ -453,21 +453,18 @@ var SetBotDp = &ToolDef{
 
 var TGDownload = &ToolDef{
 	Name:        "tg_download",
-	Description: "Download media from a Telegram message. Omit chat_id for current chat. Omit message_id to use replied message.",
+	Description: "Download media from a Telegram message by link, ID, or the current reply.",
 	Secure:      true,
 	Args: []ToolArg{
+		tgMessageLinkArg,
 		{Name: "chat_id", Type: ArgString, Description: "Chat ID or @username. Omit for current chat.", Required: false},
 		{Name: "message_id", Type: ArgString, Description: "Message ID with media. Omit for replied message.", Required: false},
 		{Name: "save_as", Type: ArgString, Description: "Optional local file path to save to", Required: false},
 	},
 	ExecuteWithContext: func(args map[string]any, userID string) string {
-		chat := resolveContextPeer(String(args, "chat_id"), userID)
-		if chat == "" {
-			return "Error: no current chat context"
-		}
-		msgID := resolveContextMessageID(String(args, "message_id"), userID)
-		if msgID == 0 {
-			return "Error: message_id required and could not be inferred"
+		chat, msgID, err := telegramMessageTarget(args, userID, "chat_id", "message_id")
+		if err != nil {
+			return "Error: " + err.Error()
 		}
 		if TGDownloadMediaFn == nil {
 			return "Error: Telegram not initialized"
@@ -482,21 +479,18 @@ var TGDownload = &ToolDef{
 
 var TGGetFile = &ToolDef{
 	Name:        "tg_get_file",
-	Description: "Download a file from a specific message and return the local path. Use this to access files from replied messages before processing. Omit chat_id for current chat, omit message_id for replied message.",
+	Description: "Download a Telegram file by message link, ID, or the current reply.",
 	Secure:      true,
 	Args: []ToolArg{
+		tgMessageLinkArg,
 		{Name: "chat_id", Type: ArgString, Description: "Chat ID or @username. Omit for current chat.", Required: false},
 		{Name: "message_id", Type: ArgString, Description: "Message ID with the file. Omit for replied message.", Required: false},
 		{Name: "save_as", Type: ArgString, Description: "Optional save path", Required: false},
 	},
 	ExecuteWithContext: func(args map[string]any, userID string) string {
-		chat := resolveContextPeer(String(args, "chat_id"), userID)
-		if chat == "" {
-			return "Error: no current chat context"
-		}
-		msgID := resolveContextMessageID(String(args, "message_id"), userID)
-		if msgID == 0 {
-			return "Error: message_id required and could not be inferred"
+		chat, msgID, err := telegramMessageTarget(args, userID, "chat_id", "message_id")
+		if err != nil {
+			return "Error: " + err.Error()
 		}
 		if TGGetFileFn == nil {
 			return "Error: Telegram not initialized"
@@ -723,20 +717,17 @@ var TGBroadcast = &ToolDef{
 
 var TGGetMessage = &ToolDef{
 	Name:        "tg_get_message",
-	Description: "Fetch a specific message by ID. Omit chat_id for current chat.",
+	Description: "Fetch a Telegram message by link, ID, or the current reply.",
 	Secure:      true,
 	Args: []ToolArg{
+		tgMessageLinkArg,
 		{Name: "chat_id", Type: ArgString, Description: "Chat ID or @username. Omit for current chat.", Required: false},
-		{Name: "message_id", Type: ArgInt, Description: "Message ID to fetch", Required: true},
+		{Name: "message_id", Type: ArgInt, Description: "Message ID to fetch", Required: false},
 	},
 	ExecuteWithContext: func(args map[string]any, userID string) string {
-		msgID, ok := Int(args, "message_id")
-		if !ok || msgID == 0 {
-			return "Error: message_id is required"
-		}
-		chat := resolveContextPeer(String(args, "chat_id"), userID)
-		if chat == "" {
-			return "Error: no current chat context"
+		chat, msgID, err := telegramMessageTarget(args, userID, "chat_id", "message_id")
+		if err != nil {
+			return "Error: " + err.Error()
 		}
 		if TGGetMessageFn == nil {
 			return "Error: Telegram not initialized"
@@ -747,22 +738,22 @@ var TGGetMessage = &ToolDef{
 
 var TGEditMessage = &ToolDef{
 	Name:        "tg_edit_message",
-	Description: "Edit a sent message. Omit chat_id for current chat.",
+	Description: "Edit a message the bot can edit, using a Telegram message link or chat and message ID.",
 	Secure:      true,
 	Args: []ToolArg{
+		tgMessageLinkArg,
 		{Name: "chat_id", Type: ArgString, Description: "Chat ID or @username. Omit for current chat.", Required: false},
-		{Name: "message_id", Type: ArgInt, Description: "Message ID to edit", Required: true},
+		{Name: "message_id", Type: ArgInt, Description: "Message ID to edit", Required: false},
 		{Name: "text", Type: ArgString, Description: "New message text (HTML allowed)", Required: true},
 	},
 	ExecuteWithContext: func(args map[string]any, userID string) string {
-		msgID, ok := Int(args, "message_id")
-		text := String(args, "text")
-		if !ok || msgID == 0 || text == "" {
-			return "Error: message_id and text are required"
+		chat, msgID, err := telegramMessageTarget(args, userID, "chat_id", "message_id")
+		if err != nil {
+			return "Error: " + err.Error()
 		}
-		chat := resolveContextPeer(String(args, "chat_id"), userID)
-		if chat == "" {
-			return "Error: no current chat context"
+		text := String(args, "text")
+		if text == "" {
+			return "Error: text is required"
 		}
 		if TGEditMessageFn == nil {
 			return "Error: Telegram not initialized"
@@ -983,30 +974,30 @@ func parseButtons(buttonsB64 string) *telegram.ReplyInlineMarkup {
 func parseButtonsSpec(spec *ButtonsSpec) *telegram.ReplyInlineMarkup {
 	kb := telegram.NewKeyboard()
 	for _, rowSpec := range spec.Rows {
-		var rowBtns []telegram.KeyboardButton
+		var rowBtns []telegram.KeyboardInlineButton
 		for _, btnSpec := range rowSpec.Buttons {
-			var btn telegram.KeyboardButton
+			var btn telegram.KeyboardInlineButton
 			switch btnSpec.Type {
 			case "url":
 				b := telegram.Button.URL(btnSpec.Text, btnSpec.URL)
 				switch btnSpec.Style {
 				case "success":
-					b.Success()
+					b.Style = &telegram.KeyboardButtonStyle{BgSuccess: true}
 				case "danger":
-					b.Danger()
+					b.Style = &telegram.KeyboardButtonStyle{BgDanger: true}
 				default:
-					b.Primary()
+					b.Style = &telegram.KeyboardButtonStyle{BgPrimary: true}
 				}
 				btn = b
 			default: // "data"
 				b := telegram.Button.Data(btnSpec.Text, btnSpec.Data)
 				switch btnSpec.Style {
 				case "success":
-					b.Success()
+					b.Style = &telegram.KeyboardButtonStyle{BgSuccess: true}
 				case "danger":
-					b.Danger()
+					b.Style = &telegram.KeyboardButtonStyle{BgDanger: true}
 				default:
-					b.Primary()
+					b.Style = &telegram.KeyboardButtonStyle{BgPrimary: true}
 				}
 				btn = b
 			}

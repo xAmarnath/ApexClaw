@@ -4,15 +4,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"log"
 	"maps"
 	"math/big"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,13 +26,16 @@ import (
 
 	"apexclaw/model"
 
-	"github.com/amarnathcjd/gogram/telegram"
 	"github.com/joho/godotenv"
+	"github.com/xAmarnath/gogram/telegram"
 )
 
 type TelegramBot struct {
-	client      *telegram.Client
-	botUsername string
+	client       *telegram.Client
+	botUsername  string
+	botID        int64
+	ingress      *telegramIngress
+	pendingFiles telegramPendingFiles
 }
 
 var (
@@ -41,7 +45,6 @@ var (
 	inlineQueryMu sync.Mutex
 	inlineQueries = make(map[string]string) // shortID -> full query text
 
-	reTrailingAck = regexp.MustCompile(`(?i)^(done|sent|shared|posted|delivered|ok|okay|sure)[.! ]*$`)
 )
 
 func setTelegramContext(userID string, ctx map[string]any) {
@@ -91,9 +94,6 @@ func formatTGContext(ctx map[string]any) string {
 		// Quoted form for free-form text values (with newline-flattening)
 		s := fmt.Sprintf("%v", v)
 		s = strings.ReplaceAll(s, "\n", " ⏎ ")
-		if len(s) > 300 {
-			s = s[:300] + "…"
-		}
 		fmt.Fprintf(&sb, "- %s: %q\n", k, s)
 	}
 
@@ -150,6 +150,9 @@ func formatTGContext(ctx map[string]any) string {
 	if v, ok := ctx["reply_text"]; ok && v != "" {
 		emitQ("reply_text", v)
 	}
+	if v, ok := ctx["reply_quote"]; ok && v != "" {
+		emitQ("reply_quote", v)
+	}
 	if v, ok := ctx["reply_media_type"]; ok {
 		emit("reply_media_type", v)
 	}
@@ -166,23 +169,24 @@ func formatTGContext(ctx map[string]any) string {
 	return strings.TrimRight(sb.String(), "\n")
 }
 
-// buildMsgContext returns a rich, AI-friendly context map describing the
-// incoming Telegram message. When the message is a REPLY, we eagerly resolve:
-//   - the replied-to message's full text content
-//   - the replied-to sender's display name/username
-//   - any media on the replied-to message (downloaded to a temp file)
-//   - for images, the file is automatically uploaded to ZAI so the model can
-//     see/edit it on its next chat turn (auto-attached via session.AttachZAIFile)
-//
-// This means the model never needs to call extra tools like tg_get_message
-// or tg_download just to act on what the user replied to.
+// buildMsgContext resolves reply metadata in chats the bot can access.
 func buildMsgContext(m *telegram.NewMessage, userID string, extras map[string]any) map[string]any {
+	var reply *telegram.NewMessage
+	if m.IsReply() {
+		reply, _ = m.GetReplyMessage()
+	}
+	return buildMessageContext(m, userID, extras, reply)
+}
+
+// buildMessageContext never fetches messages, so guest queries can supply their references.
+func buildMessageContext(m *telegram.NewMessage, userID string, extras map[string]any, reply *telegram.NewMessage) map[string]any {
 	ctx := map[string]any{
-		"sender_id":       userID,
-		"telegram_id":     m.ChatID(),
-		"msg_id":          int64(m.ID),
-		"is_private_chat": m.IsPrivate(),
-		"chat_type":       "private",
+		"sender_id":        userID,
+		"telegram_id":      m.ChatID(),
+		"telegram_peer_id": m.ChannelID(),
+		"msg_id":           int64(m.ID),
+		"is_private_chat":  m.IsPrivate(),
+		"chat_type":        "private",
 	}
 	if !m.IsPrivate() {
 		ctx["chat_type"] = "group/channel"
@@ -200,7 +204,7 @@ func buildMsgContext(m *telegram.NewMessage, userID string, extras map[string]an
 
 	if m.IsReply() {
 		ctx["reply_id"] = int64(m.ReplyToMsgID())
-		if r, err := m.GetReplyMessage(); err == nil && r != nil {
+		if r := reply; r != nil && r.Message != nil {
 			ctx["reply_sender_id"] = fmt.Sprintf("%d", r.SenderID())
 			if rs := r.Sender; rs != nil {
 				if rs.Username != "" {
@@ -218,7 +222,7 @@ func buildMsgContext(m *telegram.NewMessage, userID string, extras map[string]an
 				ctx["reply_has_text"] = true
 			}
 
-			if r.IsMedia() {
+			if hasTelegramAttachment(r) {
 				ctx["reply_has_file"] = true
 				ctx["replied_id"] = int64(r.ID)
 				if r.File != nil && r.File.Name != "" {
@@ -259,7 +263,13 @@ func NewTelegramBot() (*TelegramBot, error) {
 	if Cfg.TelegramAPIID == 0 || Cfg.TelegramAPIHash == "" || Cfg.TelegramBotToken == "" {
 		return nil, fmt.Errorf("telegram not configured")
 	}
+	telegramSession := ""
+	if ingress := os.Getenv("APEXCLAW_TELEGRAM_INGRESS_DB"); ingress != "" {
+		fingerprint := sha256.Sum256([]byte(Cfg.TelegramBotToken))
+		telegramSession = filepath.Join(filepath.Dir(ingress), fmt.Sprintf("telegram-%x.session", fingerprint[:8]))
+	}
 	client, err := telegram.NewClient(telegram.ClientConfig{
+		Session: telegramSession,
 		AppID:   int32(Cfg.TelegramAPIID),
 		AppHash: Cfg.TelegramAPIHash,
 	})
@@ -276,28 +286,44 @@ func (b *TelegramBot) Start() error {
 	}
 	me, _ := b.client.GetMe()
 	if me != nil {
-		log.Printf("[TG] logged in as @%s (%d)", me.Username, me.ID)
+		log.Printf("[TG] logged in as @%s (%d), guest_mode=%t", me.Username, me.ID, me.BotGuestchat)
 		b.botUsername = me.Username
+		b.botID = me.ID
+	}
+	if path := os.Getenv("APEXCLAW_TELEGRAM_INGRESS_DB"); path != "" {
+		if b.botID == 0 {
+			return fmt.Errorf("Telegram bot identity unavailable")
+		}
+		ingress, err := openTelegramIngress(path, b.botID)
+		if err != nil {
+			return fmt.Errorf("open Telegram ingress store: %w", err)
+		}
+		b.ingress = ingress
 	}
 
 	StartHeartbeat(b.client)
 
-	b.client.OnCommand("start", b.handleStart)
-	b.client.OnCommand("reset", b.handleReset)
-	b.client.OnCommand("status", b.handleStatus)
-	b.client.OnCommand("tasks", b.handleTasks)
-	b.client.OnCommand("tools", b.handleTools)
-	b.client.OnCommand("addsudo", b.handleAddSudo)
-	b.client.OnCommand("rmsudo", b.handleRmSudo)
-	b.client.OnCommand("listsudo", b.handleListSudo)
-	b.client.OnCommand("webcode", b.handleWebCode)
-	b.client.OnCommand("settings", b.handleSettings)
+	b.client.OnCommand("start", b.dedupeTelegramCommand(b.handleStart))
+	b.client.OnCommand("reset", b.dedupeTelegramCommand(b.handleReset))
+	b.client.OnCommand("status", b.dedupeTelegramCommand(b.handleStatus))
+	b.client.OnCommand("parallel", b.handleParallel)
+	b.client.OnCommand("queue", b.dedupeTelegramCommand(b.handleQueue))
+	b.client.OnCommand("clearqueue", b.dedupeTelegramCommand(b.handleClearQueue))
+	b.client.OnCommand("skills", b.dedupeTelegramCommand(b.handleSkills))
+	b.client.OnCommand("tasks", b.dedupeTelegramCommand(b.handleTasks))
+	b.client.OnCommand("tools", b.dedupeTelegramCommand(b.handleTools))
+	b.client.OnCommand("addsudo", b.dedupeTelegramCommand(b.handleAddSudo))
+	b.client.OnCommand("rmsudo", b.dedupeTelegramCommand(b.handleRmSudo))
+	b.client.OnCommand("listsudo", b.dedupeTelegramCommand(b.handleListSudo))
+	b.client.OnCommand("webcode", b.dedupeTelegramCommand(b.handleWebCode))
+	b.client.OnCommand("settings", b.dedupeTelegramCommand(b.handleSettings))
 
 	b.client.On(telegram.OnMessage, func(m *telegram.NewMessage) error {
-		if m.Sender == nil || m.Sender.Bot || m.IsOutgoing() {
+		observeTelegramThread(m)
+		if isTelegramGeneratedMessage(m, b.botID) {
 			return nil
 		}
-		if m.IsMedia() {
+		if hasTelegramAttachment(m) {
 			return nil
 		}
 		text := m.Text()
@@ -308,10 +334,10 @@ func (b *TelegramBot) Start() error {
 	})
 
 	b.client.On(telegram.OnMessage, func(m *telegram.NewMessage) error {
-		if m.Sender == nil || m.Sender.Bot || m.IsOutgoing() {
+		if isTelegramGeneratedMessage(m, b.botID) {
 			return nil
 		}
-		if !m.IsMedia() {
+		if !hasTelegramAttachment(m) {
 			return nil
 		}
 		if m.Voice() != nil || m.Audio() != nil {
@@ -328,7 +354,7 @@ func (b *TelegramBot) Start() error {
 				"Ask ApexClaw",
 				"You are not authorized to use this bot.",
 				"Deploy your own: <pre language=\"bash\">curl -fsSL https://claw.gogram.fun | bash</pre>\n\nThen run: <pre language=\"bash\">apexclaw</pre>",
-				&telegram.ArticleOptions{ID: "unauthorized", ReplyMarkup: telegram.InlineData("[unauthorized]", "[unauthorized]")},
+				&telegram.ArticleOptions{ID: "unauthorized", ReplyMarkup: telegram.NewKeyboard().AddRow(telegram.Button.Data("[unauthorized]", "[unauthorized]")).Build()},
 			)
 			_, err := iq.Answer(builder.Results(), &telegram.InlineSendOptions{CacheTime: 0})
 			return err
@@ -347,7 +373,7 @@ func (b *TelegramBot) Start() error {
 			"Ask ApexClaw",
 			query,
 			"[processing]",
-			&telegram.ArticleOptions{ID: shortID, ReplyMarkup: telegram.InlineData("[PROCESSING]", "[PROCESSING]")},
+			&telegram.ArticleOptions{ID: shortID, ReplyMarkup: telegram.NewKeyboard().AddRow(telegram.Button.Data("[PROCESSING]", "[PROCESSING]")).Build()},
 		)
 		_, err := iq.Answer(builder.Results(), &telegram.InlineSendOptions{CacheTime: 0})
 		return err
@@ -385,12 +411,12 @@ func (b *TelegramBot) Start() error {
 			fullMsg = ctxPrefix + "\n" + query
 		}
 
-		timeoutCtx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
+		timeoutCtx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		session := GetOrCreateAgentSession(userID)
+		session := GetOrCreateAgentSession(telegramSessionKey(userID, is.ChatID()))
 
-		result, err := session.RunStream(timeoutCtx, requestID, fullMsg, func(string) {})
+		result, err := session.runTelegramInput(timeoutCtx, requestID, fullMsg, nil, nil)
 		if err != nil {
 			log.Printf("[TG] inline agent error for %s: %v", userID, err)
 			is.Edit("Error: Something went wrong processing your query.")
@@ -401,7 +427,7 @@ func (b *TelegramBot) Start() error {
 		if result == "" {
 			result = "Done."
 		}
-		_, err = is.Edit(result, &telegram.SendOptions{ParseMode: telegram.HTML})
+		_, err = is.Edit(telegramPlain(guestReplyHTML(result)), &telegram.SendOptions{ParseMode: "none"})
 		return nil
 	})
 
@@ -420,6 +446,9 @@ func (b *TelegramBot) Start() error {
 			return nil
 		}
 
+		if !b.claimTelegramEvent(fmt.Sprintf("callback:%d", c.QueryID)) {
+			return nil
+		}
 		callbackData := c.DataString()
 		log.Printf("[TG] callback from %s: %q", userID, callbackData)
 
@@ -436,26 +465,18 @@ func (b *TelegramBot) Start() error {
 			return nil
 		}
 		if callbackData == "__MAX_ITER_CONTINUE__" {
-			c.Edit("▶️ Continuing...", &telegram.SendOptions{ParseMode: telegram.HTML})
-			c.Answer("Resuming...")
-			session := GetOrCreateAgentSession(userID)
-			onChunk, _, done := b.newStreamHandler(c.ChatID, int64(c.MessageID), userID)
-			cbCtx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
-			defer cancel()
-			result, err := session.RunStream(cbCtx, userID, "Please continue from where you left off and complete the task.", onChunk)
-			if strings.Contains(result, "[MAX_ITERATIONS]") {
-				done()
-				explanation := strings.TrimSpace(strings.Replace(result, "[MAX_ITERATIONS]\n", "", 1))
-				if explanation == "" {
-					explanation = "Hit the iteration limit again."
-				}
-				b.sendMaxIterButtons(c.ChatID, int64(c.MessageID), userID, explanation)
+			if !b.claimTelegramEvent(fmt.Sprintf("continue:%d:%d", c.ChatID, c.MessageID)) {
+				c.Answer("This request already resumed.")
 				return nil
 			}
-			done()
-			if err != nil {
-				c.Answer(fmt.Sprintf("Error: %v", err), &telegram.CallbackOptions{Alert: true})
-			}
+			c.Edit("Continuing...", &telegram.SendOptions{ParseMode: telegram.HTML})
+			c.Answer("Resuming...")
+			session := GetOrCreateAgentSession(telegramSessionKey(userID, c.ChatID))
+			onChunk, _, done := b.newStreamHandler(c.ChatID, int64(c.MessageID), userID)
+			cbCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			result, err := session.RunStream(cbCtx, userID, "Please continue from where you left off and complete the task.", onChunk)
+			finishTelegramTurn(onChunk, done, result, err)
 			return nil
 		}
 
@@ -471,7 +492,8 @@ func (b *TelegramBot) Start() error {
 			ctx["chat_type"] = "group/channel"
 			ctx["group_id"] = c.ChatID
 		}
-		requestID := fmt.Sprintf("%s:%d:%d", userID, c.ChatID, c.MessageID)
+		requestID := fmt.Sprintf("%s:callback:%d", userID, c.QueryID)
+		ctx["telegram_peer_id"] = (&telegram.NewMessage{Message: &telegram.MessageObj{PeerID: c.Peer}}).ChannelID()
 		setTelegramContext(requestID, ctx)
 		defer deleteTelegramContext(requestID)
 		cbCtxPrefix := formatTGContext(ctx)
@@ -480,104 +502,34 @@ func (b *TelegramBot) Start() error {
 			cbMsg = cbCtxPrefix + "\n" + cbMsg
 		}
 
-		session := GetOrCreateAgentSession(userID)
+		session := GetOrCreateAgentSession(telegramSessionKey(userID, c.ChatID))
 		onChunk, _, done := b.newStreamHandler(c.ChatID, int64(c.MessageID), requestID)
-		cbCtx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
+		cbCtx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		_, err := session.RunStream(cbCtx, requestID, cbMsg, onChunk)
-		done()
-
-		if err != nil {
-			c.Answer(fmt.Sprintf("Error: %v", err), &telegram.CallbackOptions{Alert: true})
-		}
+		result, err := session.runTelegramInput(cbCtx, requestID, cbMsg, nil, onChunk)
+		finishTelegramTurn(onChunk, done, result, err)
 		return nil
 	})
 
-	b.client.OnGuestChat(b.handleGuestChat)
+	// Guest DMs contain peers the bot cannot resolve. Use the update payload
+	// directly instead of the normal message packer, which looks up users.
+	if os.Getenv("APEXCLAW_GUEST_BOT_API") == "true" {
+		go b.pollGuestBotAPI()
+	} else {
+		b.client.OnRaw(&telegram.UpdateBotGuestChatQuery{}, func(update telegram.Update, client *telegram.Client) error {
+			guest, ok := update.(*telegram.UpdateBotGuestChatQuery)
+			if !ok {
+				return nil
+			}
+			return b.handleGuestChat(telegramGuestFromUpdate(client, guest))
+		})
+	}
 
 	return nil
 }
 
-func (b *TelegramBot) handleGuestChat(g *telegram.GuestChatQuery) error {
-	if g.Message == nil {
-		return nil
-	}
-	text := strings.TrimSpace(g.Message.Text())
-	if b.botUsername != "" {
-		text = strings.TrimSpace(strings.TrimPrefix(text, "@"+b.botUsername))
-	}
-	if text == "" {
-		_, err := g.Article("ApexClaw", "ask me something", "Send a message with @"+b.botUsername+" followed by your question.")
-		return err
-	}
-
-	senderID := int64(0)
-	if g.Message.Sender != nil {
-		senderID = g.Message.Sender.ID
-	}
-	userID := strconv.FormatInt(senderID, 10)
-	if !IsSudo(userID) {
-		_, err := g.Article("ApexClaw", "unauthorized", "You are not authorized to use this bot. Deploy your own: curl -fsSL https://claw.gogram.fun | bash")
-		return err
-	}
-
-	log.Printf("[TG] guest chat from %s (chat %d): %q", userID, g.Message.ChatID(), truncate(text, 80))
-
-	ctxData := map[string]any{
-		"sender_id":       userID,
-		"telegram_id":     g.Message.ChatID(),
-		"msg_id":          int64(g.Message.ID),
-		"is_private_chat": false,
-		"chat_type":       "guest",
-		"guest_chat":      true,
-	}
-	setTelegramContext(userID, ctxData)
-	defer deleteTelegramContext(userID)
-
-	prefix := formatTGContext(ctxData)
-	prompt := text
-	if prefix != "" {
-		prompt = prefix + "\n" + text
-	}
-
-	timeoutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	session := GetOrCreateAgentSession(userID)
-	result, err := session.RunStream(timeoutCtx, userID, prompt, func(string) {})
-	if err != nil {
-		log.Printf("[TG] guest agent error for %s: %v", userID, err)
-		_, aErr := g.Article("ApexClaw", "error", "Sorry — something went wrong. Please try again.")
-		return aErr
-	}
-
-	result = cleanResultForTelegram(result)
-	result = strings.TrimSpace(result)
-	if strings.Contains(result, "[MAX_ITERATIONS]") {
-		result = strings.TrimSpace(strings.Replace(result, "[MAX_ITERATIONS]\n", "", 1))
-		if result == "" {
-			result = "Hit the iteration limit before completing the task."
-		}
-	}
-	if result == "" {
-		result = "Done."
-	}
-	if len(result) > 4000 {
-		result = result[:4000] + "…"
-	}
-
-	desc := strings.TrimSpace(strings.SplitN(result, "\n", 2)[0])
-	if len(desc) > 100 {
-		desc = desc[:100] + "…"
-	}
-
-	_, err = g.Article("ApexClaw", desc, result, &telegram.ArticleOptions{ParseMode: telegram.HTML})
-	return err
-}
-
 var (
-	mentionApexRe = regexp.MustCompile(`(?i)\bapex(claw)?\b`)
-	echoOpenerRe  = regexp.MustCompile(`(?i)^\s*apexclaw\s*:\s*`)
+	echoOpenerRe = regexp.MustCompile(`(?i)^\s*apexclaw\s*:\s*`)
 )
 
 var recentlyHandled = struct {
@@ -587,13 +539,12 @@ var recentlyHandled = struct {
 
 const recentlyHandledMaxSize = 5000
 
-func alreadyHandled(chatID int64, msgID int32) bool {
-	key := fmt.Sprintf("%d:%d", chatID, msgID)
+func alreadyHandledKey(key string, ttl time.Duration) bool {
 	recentlyHandled.Lock()
 	defer recentlyHandled.Unlock()
 	now := time.Now()
 	for k, t := range recentlyHandled.ids {
-		if now.Sub(t) > 2*time.Minute {
+		if !now.Before(t) {
 			delete(recentlyHandled.ids, k)
 		}
 	}
@@ -615,18 +566,8 @@ func alreadyHandled(chatID int64, msgID int32) bool {
 	if _, ok := recentlyHandled.ids[key]; ok {
 		return true
 	}
-	recentlyHandled.ids[key] = now
+	recentlyHandled.ids[key] = now.Add(ttl)
 	return false
-}
-
-func (b *TelegramBot) isBotMentioned(text string) bool {
-	if uname := strings.TrimSpace(b.botUsername); uname != "" {
-		needle := "@" + strings.ToLower(uname)
-		if strings.Contains(strings.ToLower(text), needle) {
-			return true
-		}
-	}
-	return mentionApexRe.MatchString(text)
 }
 
 func looksLikeBotEcho(text string) bool {
@@ -638,19 +579,19 @@ func looksLikeBotEcho(text string) bool {
 }
 
 func (b *TelegramBot) handleText(m *telegram.NewMessage, text string) error {
-	if alreadyHandled(m.ChatID(), m.ID) {
-		log.Printf("[TG] dropping duplicate event for chat=%d msg=%d", m.ChatID(), m.ID)
-		return nil
-	}
+	return b.handleTextRequest(m, text, false)
+}
+
+func (b *TelegramBot) handleTextRequest(m *telegram.NewMessage, text string, parallel bool) error {
 	userID := strconv.FormatInt(m.SenderID(), 10)
 	if !IsSudo(userID) {
 		return nil
 	}
 
-	if !m.IsPrivate() {
+	if !m.IsPrivate() && !parallel {
 		mentioned := b.isBotMentioned(text)
 		if !mentioned && m.IsReply() {
-			if r, err := m.GetReplyMessage(); err == nil && r.SenderID() == b.client.Me().ID {
+			if b.isReplyToBot(m) {
 				mentioned = true
 			}
 		}
@@ -659,48 +600,100 @@ func (b *TelegramBot) handleText(m *telegram.NewMessage, text string) error {
 		}
 	}
 
+	var mentioned bool
+	text, mentioned = b.stripBotMention(text, true)
+	if mentioned {
+		if handler, command := b.mentionedCommand(text); handler != nil {
+			copyMsg, copyBody := *m, *m.Message
+			copyBody.Message = command
+			copyBody.Entities = nil
+			copyMsg.Message = &copyBody
+			if strings.Fields(command)[0] == "/parallel" {
+				return handler(&copyMsg)
+			}
+			return b.dedupeTelegramCommand(handler)(&copyMsg)
+		}
+		if text == "" {
+			if !b.claimTelegramMessage(m, "mention") {
+				return nil
+			}
+			_, err := m.Reply("Send a question after the mention, or use /status.")
+			return err
+		}
+	}
+
+	if !parallel && isTelegramAcknowledgment(text) {
+		return nil
+	}
 	if looksLikeBotEcho(text) {
 		log.Printf("[TG] ignoring message that appears to be a quote of bot output: %q", truncate(text, 80))
 		return nil
 	}
 
-	if existing := tryGetAgentSession(userID); existing != nil && existing.IsBusy() {
-		log.Printf("[TG] dropping message from %s — session is mid-turn (%q)", userID, truncate(text, 60))
+	if !b.claimTelegramMessage(m, "text") {
 		return nil
 	}
 
-	log.Printf("[TG] msg from %s (chat %d): %q", userID, m.ChatID(), truncate(text, 80))
+	log.Printf("[TG] msg from %s (chat %d, msg %d)", userID, m.ChatID(), m.ID)
 	requestID := fmt.Sprintf("%s:%d:%d", userID, m.ChatID(), m.ID)
 	msgCtxData := buildMsgContext(m, userID, nil)
 
-	timeoutCtx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
+	timeoutCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	b.sendTyping(m)
-	session := GetOrCreateAgentSession(userID)
+	session := GetOrCreateAgentSession(telegramSessionKey(userID, m.ChatID()))
+	if parallel {
+		session = NewAgentSession(GlobalRegistry, Cfg.DefaultModel, "telegram")
+	}
+	var attachments []model.ZAIFile
+	msgCtxData["explicit_followup"] = hasTelegramFollowupPrefix(text)
 
-	// If the user replied to a media message, eagerly download it and (for images)
-	// attach to the ZAI session so the model can see/edit it without a separate
-	// tool call. This lets the user say "edit this" or "what's in this" in a reply
-	// and have it Just Work.
-	if v, ok := msgCtxData["reply_has_file"]; ok && v == true {
-		if r, err := m.GetReplyMessage(); err == nil && r != nil {
-			if path, derr := r.Download(); derr == nil && path != "" {
-				msgCtxData["reply_file_path"] = path
-				log.Printf("[TG] auto-downloaded replied media to %s", path)
-				if isImageFile(path) {
-					upCtx, upCancel := context.WithTimeout(timeoutCtx, 30*time.Second)
-					if zf, uerr := model.ZAIUpload(upCtx, path); uerr == nil && zf != nil {
-						session.AttachZAIFile(*zf)
-						msgCtxData["reply_image_attached"] = true
-						log.Printf("[TG] attached replied image to zai session (file_id=%s)", zf.FileID)
-					} else if uerr != nil {
-						log.Printf("[TG] zai upload of replied image failed: %v", uerr)
-					}
-					upCancel()
+	var media *telegram.NewMessage
+	if msgCtxData["reply_has_file"] == true {
+		media, _ = m.GetReplyMessage()
+	} else if m.IsPrivate() && !m.IsReply() && !parallel && telegramCanUsePendingFile(text) {
+		media = b.pendingFiles.take(m.ChatID(), m.ID)
+	}
+	if media != nil {
+		if m.IsPrivate() && m.IsReply() {
+			b.pendingFiles.forget(m.ChatID(), media.ID)
+		}
+		dir, err := os.MkdirTemp("", "apexclaw-telegram-")
+		if err != nil {
+			b.safeSendText(m.ChatID(), int64(m.ID), "I couldn't prepare the attachment. Please resend it and try again.")
+			return nil
+		}
+		defer os.RemoveAll(dir)
+		name := "attachment"
+		if media.File != nil && media.File.Name != "" {
+			name = filepath.Base(strings.ReplaceAll(media.File.Name, "\\", "/"))
+			if !filepath.IsLocal(name) || name == "." {
+				name = "attachment"
+			}
+		}
+		path, err := media.Download(&telegram.DownloadOptions{FileName: filepath.Join(dir, name)})
+		if err != nil || path == "" {
+			log.Printf("[TG] requested attachment download failed chat=%d msg=%d: %v", m.ChatID(), media.ID, err)
+			b.safeSendText(m.ChatID(), int64(m.ID), "I couldn't download that attachment. Please resend it with your instructions in the caption.")
+			return nil
+		}
+		if m.IsReply() {
+			msgCtxData["reply_file_path"] = path
+		} else {
+			msgCtxData["file_path"], msgCtxData["file_name"] = path, name
+		}
+		if isImageFile(path) {
+			upCtx, upCancel := context.WithTimeout(timeoutCtx, 30*time.Second)
+			zf, err := model.ZAIUpload(upCtx, path)
+			upCancel()
+			if err == nil && zf != nil {
+				attachments = append(attachments, *zf)
+				if m.IsReply() {
+					msgCtxData["reply_image_attached"] = true
 				}
-			} else if derr != nil {
-				log.Printf("[TG] failed to download replied media: %v", derr)
+			} else if err != nil {
+				log.Printf("[TG] attachment image upload failed: %v", err)
 			}
 		}
 	}
@@ -713,66 +706,32 @@ func (b *TelegramBot) handleText(m *telegram.NewMessage, text string) error {
 		text = ctxPrefix + "\n" + text
 	}
 
-	onChunk, _, done := b.newStreamHandler(m.ChatID(), int64(m.ID), requestID)
-	result, err := session.RunStream(timeoutCtx, requestID, text, onChunk)
+	onChunk, _, done := b.newStreamHandler(m.ChannelID(), int64(m.ID), requestID)
+	result, err := session.runTelegramInput(timeoutCtx, requestID, text, attachments, onChunk)
 
-	if err != nil {
-		done()
-		if errors.Is(err, ErrBusy) || errors.Is(err, context.Canceled) {
-			return nil
-		}
-		log.Printf("[TG] agent error for %s: %v", userID, err)
-		b.safeSendText(m.ChatID(), 0, friendlyErrorMessage(err))
-		return nil
-	}
-
-	result = cleanResultForTelegram(result)
-
-	if strings.Contains(result, "[MAX_ITERATIONS]") {
-		done() // clear progress message first
-		explanation := strings.TrimSpace(strings.Replace(result, "[MAX_ITERATIONS]\n", "", 1))
-		if explanation == "" {
-			explanation = "Hit the iteration limit before completing the task."
-		}
-		b.sendMaxIterButtons(m.ChatID(), int64(m.ID), userID, explanation)
-		return nil
-	}
-
-	done()
+	finishTelegramTurn(onChunk, done, result, err)
 	return nil
 }
 
-func (b *TelegramBot) sendMaxIterButtons(chatID, replyToMsgID int64, userID, explanation string) {
-	text := explanation + "\n\n<i>Reached the step limit. Would you like to continue?</i>"
+func telegramStepLimitButtons() *telegram.ReplyInlineMarkup {
 	kb := telegram.NewKeyboard()
 	kb.AddRow(
-		telegram.Button.Data("▶️ Continue", "__MAX_ITER_CONTINUE__").Success(),
-		telegram.Button.Data("🛑 Stop", "__MAX_ITER_STOP__").Danger(),
+		telegram.KeyboardInlineButton{Text: "Continue", Type: &telegram.InlineButtonTypeCallback{Data: []byte("__MAX_ITER_CONTINUE__")}, Style: &telegram.KeyboardButtonStyle{BgSuccess: true}},
+		telegram.KeyboardInlineButton{Text: "Stop", Type: &telegram.InlineButtonTypeCallback{Data: []byte("__MAX_ITER_STOP__")}, Style: &telegram.KeyboardButtonStyle{BgDanger: true}},
 	)
-	opts := &telegram.SendOptions{ParseMode: telegram.HTML, ReplyMarkup: kb.Build()}
-	if replyToMsgID > 0 {
-		opts.ReplyID = int32(replyToMsgID)
-	}
-	b.client.SendMessage(chatID, text, opts)
+	return kb.Build()
 }
 
 func (b *TelegramBot) handleVoice(m *telegram.NewMessage) error {
-	if alreadyHandled(m.ChatID(), m.ID) {
-		log.Printf("[TG] dropping duplicate voice event for chat=%d msg=%d", m.ChatID(), m.ID)
-		return nil
-	}
-	userID := strconv.FormatInt(m.Sender.ID, 10)
+	userID := strconv.FormatInt(m.SenderID(), 10)
 	if !IsSudo(userID) {
 		return nil
 	}
-	if !m.IsPrivate() {
-		if !m.IsReply() {
-			return nil
-		}
-		r, err := m.GetReplyMessage()
-		if err != nil || r.SenderID() != b.client.Me().ID {
-			return nil
-		}
+	if !m.IsPrivate() && !b.isBotMentioned(m.Text()) && !b.isReplyToBot(m) {
+		return nil
+	}
+	if !b.claimTelegramMessage(m, "voice") {
+		return nil
 	}
 
 	log.Printf("[TG] voice from %s (chat %d)", userID, m.ChatID())
@@ -794,7 +753,7 @@ func (b *TelegramBot) handleVoice(m *telegram.NewMessage) error {
 	}
 
 	log.Printf("[TG] transcribed: %q", transcribed)
-	voiceMsgCtx := buildMsgContext(m, userID, nil)
+	voiceMsgCtx := buildMsgContext(m, userID, map[string]any{"explicit_followup": hasTelegramFollowupPrefix(transcribed)})
 	requestID := fmt.Sprintf("%s:%d:%d", userID, m.ChatID(), m.ID)
 	setTelegramContext(requestID, voiceMsgCtx)
 	defer deleteTelegramContext(requestID)
@@ -803,57 +762,56 @@ func (b *TelegramBot) handleVoice(m *telegram.NewMessage) error {
 		transcribed = voiceCtxPrefix + "\n" + transcribed
 	}
 
-	timeoutCtx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
+	timeoutCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	session := GetOrCreateAgentSession(userID)
-	onChunk, _, done := b.newStreamHandler(m.ChatID(), int64(m.ID), requestID)
-	_, err = session.RunStream(timeoutCtx, requestID, transcribed, onChunk)
-	done()
-
-	if err != nil {
-		log.Printf("[TG] agent error for voice: %v", err)
-		_, _ = m.Reply(friendlyErrorMessage(err))
-	}
+	session := GetOrCreateAgentSession(telegramSessionKey(userID, m.ChatID()))
+	onChunk, _, done := b.newStreamHandler(m.ChannelID(), int64(m.ID), requestID)
+	result, err := session.runTelegramInput(timeoutCtx, requestID, transcribed, nil, onChunk)
+	finishTelegramTurn(onChunk, done, result, err)
 	return nil
 }
 
 func (b *TelegramBot) handleFile(m *telegram.NewMessage) error {
-	if alreadyHandled(m.ChatID(), m.ID) {
-		log.Printf("[TG] dropping duplicate file event for chat=%d msg=%d", m.ChatID(), m.ID)
-		return nil
-	}
 	userID := strconv.FormatInt(m.SenderID(), 10)
 	if !IsSudo(userID) {
 		return nil
 	}
-	if !m.IsPrivate() {
-		if !m.IsReply() {
-			return nil
-		}
-		r, err := m.GetReplyMessage()
-		if err != nil || r.SenderID() != b.client.Me().ID {
-			return nil
-		}
+	if !m.IsPrivate() && !b.isBotMentioned(m.Text()) && !b.isReplyToBot(m) {
+		return nil
+	}
+	if !b.claimTelegramMessage(m, "file") {
+		return nil
 	}
 
-	fileName := m.File.Name
+	caption, _ := b.stripBotMention(m.Text(), true)
+	if strings.TrimSpace(caption) == "" && m.IsPrivate() {
+		b.pendingFiles.remember(m.ChatID(), m)
+		return nil
+	}
+
+	fileName := "attachment"
+	if m.File != nil && m.File.Name != "" {
+		fileName = m.File.Name
+	}
 	b.sendTyping(m)
 
 	filePath, err := m.Download()
 	if err != nil {
+		log.Printf("[TG] attachment download failed chat=%d msg=%d: %v", m.ChatID(), m.ID, err)
+		b.safeSendText(m.ChatID(), int64(m.ID), "I couldn't download that attachment from Telegram. Please resend it or share its download link.")
 		return nil
 	}
 	defer os.Remove(filePath)
 
-	caption := m.Text()
 	if caption == "" {
 		caption = fmt.Sprintf("Process this file: %s", fileName)
 	}
 
 	fileMsgCtx := buildMsgContext(m, userID, map[string]any{
-		"file_name": fileName,
-		"file_path": filePath,
+		"file_name":         fileName,
+		"file_path":         filePath,
+		"explicit_followup": hasTelegramFollowupPrefix(caption),
 	})
 	requestID := fmt.Sprintf("%s:%d:%d", userID, m.ChatID(), m.ID)
 	setTelegramContext(requestID, fileMsgCtx)
@@ -863,27 +821,27 @@ func (b *TelegramBot) handleFile(m *telegram.NewMessage) error {
 		caption = fileCtxPrefix + "\n" + caption
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	session := GetOrCreateAgentSession(userID)
+	session := GetOrCreateAgentSession(telegramSessionKey(userID, m.ChatID()))
 
+	var attachments []model.ZAIFile
 	if isImageFile(filePath) {
 		upCtx, upCancel := context.WithTimeout(ctx, 30*time.Second)
 		zf, uerr := model.ZAIUpload(upCtx, filePath)
 		upCancel()
 		if uerr == nil && zf != nil {
-			session.AttachZAIFile(*zf)
+			attachments = append(attachments, *zf)
 			log.Printf("[TG] attached %s to zai session (file_id=%s)", fileName, zf.FileID)
 		} else if uerr != nil {
 			log.Printf("[TG] zai upload failed for %s: %v", fileName, uerr)
 		}
 	}
 
-	if _, err = session.Run(ctx, requestID, caption); err != nil {
-		log.Printf("[TG] agent error for file: %v", err)
-		_, _ = m.Reply(friendlyErrorMessage(err))
-	}
+	onChunk, _, done := b.newStreamHandler(m.ChannelID(), int64(m.ID), requestID)
+	result, err := session.runTelegramInput(ctx, requestID, caption, attachments, onChunk)
+	finishTelegramTurn(onChunk, done, result, err)
 	return nil
 }
 
@@ -936,88 +894,23 @@ func cleanResultForTelegram(result string) string {
 	result = reMermaidBlock.ReplaceAllString(result, "")
 	result = reCitationMarker.ReplaceAllString(result, "")
 	result = reEmoji.ReplaceAllString(result, "")
-	lines := strings.Split(result, "\n")
-	var cleaned []string
-	prevLine := ""
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "PROGRESS:") ||
-			strings.HasPrefix(trimmed, "{\"message\":") ||
-			strings.HasPrefix(trimmed, "<tool_call>") ||
-			strings.Contains(trimmed, "</tool_call>") ||
-			trimmed == "" {
-			continue
-		}
-		if trimmed == prevLine {
-			continue
-		}
-		prevLine = trimmed
-		cleaned = append(cleaned, line)
-	}
-	result = strings.Join(cleaned, "\n")
-	result = stripMarkdown(result)
+
 	return strings.TrimSpace(result)
 }
 
 var (
-	allowedTagsRe    = regexp.MustCompile(`(?i)(</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|blockquote|spoiler)>|<a href="[^"]*">|<code class="[^"]*">|<pre language="[^"]*">|<span class="tg-spoiler">|</span>)`)
 	reMermaidBlock   = regexp.MustCompile(`(?s)` + "```" + `(?:mermaid|timeline|gantt|sequenceDiagram|flowchart|graph|classDiagram|stateDiagram|erDiagram|journey|pie|gitGraph)\b.*?` + "```")
 	reCitationMarker = regexp.MustCompile(`【[^】]*】`)
 	reEmoji          = regexp.MustCompile(`[\x{1F000}-\x{1FFFF}\x{2600}-\x{27BF}\x{2300}-\x{23FF}\x{2700}-\x{27BF}\x{1F300}-\x{1F9FF}\x{1FA00}-\x{1FAFF}\x{2B00}-\x{2BFF}\x{25A0}-\x{25FF}\x{2190}-\x{21FF}\x{FE0F}]`)
-	reMdTable        = regexp.MustCompile(`(?m)(?:^\s*\|.*\|\s*$\r?\n?)+`)
 	reMdBoldStar     = regexp.MustCompile(`(?s)\*\*(.*?)\*\*`)
 	reMdBoldUnder    = regexp.MustCompile(`(?s)__(.*?)__`)
 	reMdItalicStar   = regexp.MustCompile(`(?s)\*(.*?)\*`)
-	reMdCodeBlock    = regexp.MustCompile("(?s)```[a-zA-Z0-9_+-]*\n?(.*?)```")
-	reMdInlineCode   = regexp.MustCompile("(?s)`([^`]+)`")
 	reMdHeading      = regexp.MustCompile(`(?m)^#+\s+(.*)$`)
 	reMdLink         = regexp.MustCompile(`(?:\[([^\]]+)\])\(([^)]+)\)`)
-	reExtraNewlines  = regexp.MustCompile(`\n{3,}`)
 )
 
-func stripMarkdown(s string) string {
-	s = reMdTable.ReplaceAllStringFunc(s, func(table string) string {
-		return "<pre>\n" + strings.TrimSpace(table) + "\n</pre>\n"
-	})
-
-	s = reMdBoldStar.ReplaceAllString(s, "<b>$1</b>")
-	s = reMdBoldUnder.ReplaceAllString(s, "<b>$1</b>")
-	s = reMdItalicStar.ReplaceAllString(s, "<i>$1</i>")
-	s = reMdCodeBlock.ReplaceAllString(s, "<pre>$1</pre>")
-	s = reMdInlineCode.ReplaceAllString(s, "<code>$1</code>")
-	s = reMdHeading.ReplaceAllString(s, "<b>$1</b>")
-	s = reMdLink.ReplaceAllString(s, "<a href=\"$2\">$1</a>")
-	s = strings.ReplaceAll(s, "`", "")
-
-	var mapping []string
-	protected := allowedTagsRe.ReplaceAllStringFunc(s, func(tag string) string {
-		mapping = append(mapping, tag)
-		return fmt.Sprintf("____TG_TAG_%d____", len(mapping)-1)
-	})
-
-	escaped := html.EscapeString(protected)
-
-	for i, tag := range mapping {
-		placeholder := fmt.Sprintf("____TG_TAG_%d____", i)
-		escaped = strings.Replace(escaped, placeholder, tag, 1)
-	}
-
-	escaped = reExtraNewlines.ReplaceAllString(escaped, "\n\n")
-
-	return strings.TrimSpace(escaped)
-}
-
 func (b *TelegramBot) safeSend(m *telegram.NewMessage, text string) {
-	if strings.TrimSpace(text) == "" {
-		return
-	}
-	if _, err := m.Reply(text, &telegram.SendOptions{ParseMode: telegram.HTML}); err != nil {
-		plain := strings.NewReplacer(
-			"<b>", "", "</b>", "", "<i>", "", "</i>", "",
-			"<code>", "", "</code>", "", "<pre>", "", "</pre>", "",
-		).Replace(text)
-		m.Reply(plain)
-	}
+	b.safeSendText(m.ChatID(), int64(m.ID), text)
 }
 
 func (b *TelegramBot) sendTyping(m *telegram.NewMessage) {
@@ -1028,17 +921,8 @@ func (b *TelegramBot) safeSendText(chatID int64, replyToMsgID int64, text string
 	if strings.TrimSpace(text) == "" {
 		return
 	}
-	opts := &telegram.SendOptions{ParseMode: telegram.HTML}
-	if replyToMsgID > 0 {
-		opts.ReplyID = int32(replyToMsgID)
-	}
-	if _, err := b.client.SendMessage(chatID, text, opts); err != nil {
-		plain := strings.NewReplacer(
-			"<b>", "", "</b>", "", "<i>", "", "</i>", "",
-			"<code>", "", "</code>", "", "<pre>", "", "</pre>", "",
-		).Replace(text)
-		opts.ParseMode = ""
-		b.client.SendMessage(chatID, plain, opts)
+	if _, err := sendTelegramText(b.client, chatID, text, &telegram.SendOptions{ReplyID: int32(replyToMsgID)}); err != nil {
+		log.Printf("[TG] reply delivery failed: %v", err)
 	}
 }
 
@@ -1054,6 +938,9 @@ var tgSendTools = map[string]bool{
 	"tg_broadcast":            true,
 	"tg_send_message_buttons": true,
 	"tg_send_location":        true,
+	"tg_send_rich":            true,
+	"tg_reply_message":        true,
+	"tg_forward":              true,
 }
 
 func isTGSendTool(label string) bool {
@@ -1066,363 +953,115 @@ func isTGSendTool(label string) bool {
 	return false
 }
 
+// The status message becomes the first part of the final reply. If a tool
+// already delivered the answer, remove the status instead.
 func (b *TelegramBot) newStreamHandler(chatID int64, replyToMsgID int64, senderID string) (func(string), func(), func()) {
-	type stepEntry struct {
-		id     string
-		label  string
-		status string // "running" | "done" | "failed"
-		errMsg string // populated when status == "failed"
-	}
-
-	var (
-		progressMsgID int32
-		steps         []stepEntry
-		commentary    []string
-		lastEditAt    time.Time
-		lastEditText  string
-		finalBuf      strings.Builder
-		mu            sync.Mutex
-		sentDirect    bool // true if a tg_send_* tool successfully ran
-	)
-
-	buildProgressText := func() string {
-		var sb strings.Builder
-
-		// Show recent commentary inline as italic.
-		if len(commentary) > 0 {
-			tail := commentary
-			if len(tail) > 2 {
-				tail = tail[len(tail)-2:]
-			}
-			for _, c := range tail {
-				c = strings.TrimSpace(c)
-				if c == "" {
-					continue
-				}
-				if len(c) > 200 {
-					c = c[:200] + "…"
-				}
-				fmt.Fprintf(&sb, "<i>%s</i>\n\n", escapeHTML(c))
+	var mu sync.Mutex
+	var final string
+	var sent, closed bool
+	var statusID int32
+	opts := &telegram.SendOptions{ReplyID: int32(replyToMsgID), RandomID: telegramReplyRandomID(senderID, chatID, replyToMsgID)}
+	mayAlreadyHaveReply := getTelegramContext(senderID)["callback_data"] == nil
+	progress := newTelegramProgress(700*time.Millisecond, telegramProgressInterval, func(stage string) error {
+		if statusID != 0 {
+			return editTelegramText(b.client, chatID, statusID, stage, nil)
+		}
+		if mayAlreadyHaveReply {
+			if existing, err := b.existingTelegramReply(chatID, int32(replyToMsgID)); err == nil && existing != 0 {
+				return fmt.Errorf("the request already has a reply")
 			}
 		}
-
-		if len(steps) == 0 {
-			if sb.Len() == 0 {
-				return "<i>Thinking…</i>"
-			}
-			return strings.TrimRight(sb.String(), "\n")
+		msg, err := sendTelegramChunk(b.client, chatID, telegramHTML(stage), opts)
+		if err == nil && msg != nil {
+			statusID = msg.ID
 		}
-
-		// Group identical labels — show "× N" when the same tool runs multiple times.
-		type rendered struct {
-			label  string
-			status string
-			errMsg string
-			count  int
+		return err
+	})
+	onChunk := func(chunk string) {
+		if chunk == "__FOLLOWUP__\n" || chunk == telegramDeliveryEvent {
+			progress.finish()
+		} else {
+			progress.observe(chunk)
 		}
-		var rows []rendered
-		showFrom := 0
-		if len(steps) > 6 {
-			showFrom = len(steps) - 6
-		}
-		for _, st := range steps[showFrom:] {
-			if len(rows) > 0 && rows[len(rows)-1].label == st.label && rows[len(rows)-1].status == st.status {
-				rows[len(rows)-1].count++
-				continue
-			}
-			rows = append(rows, rendered{label: st.label, status: st.status, errMsg: st.errMsg, count: 1})
-		}
-
-		for _, r := range rows {
-			suffix := ""
-			if r.count > 1 {
-				suffix = fmt.Sprintf(" × %d", r.count)
-			}
-			switch r.status {
-			case "running":
-				fmt.Fprintf(&sb, "⏳ <i>%s</i>%s\n", escapeHTML(r.label), suffix)
-			case "done":
-				fmt.Fprintf(&sb, "✅ %s%s\n", escapeHTML(r.label), suffix)
-			case "failed":
-				errText := r.errMsg
-				if len(errText) > 90 {
-					errText = errText[:90] + "…"
-				}
-				fmt.Fprintf(&sb, "❌ %s%s\n", escapeHTML(r.label), suffix)
-				if errText != "" {
-					fmt.Fprintf(&sb, "   <code>%s</code>\n", escapeHTML(errText))
-				}
-			}
-		}
-		return strings.TrimRight(sb.String(), "\n")
-	}
-
-	// editProgress: smart cadence — always render terminal events (done/failed),
-	// otherwise debounce to every 1.5s OR when the rendered text actually changes.
-	editProgress := func(force bool) {
 		mu.Lock()
 		defer mu.Unlock()
-		text := buildProgressText()
-
-		if progressMsgID == 0 {
-			opts := &telegram.SendOptions{ParseMode: telegram.HTML}
-			if replyToMsgID > 0 {
-				opts.ReplyID = int32(replyToMsgID)
-			}
-			m, err := b.client.SendMessage(chatID, text, opts)
-			if err == nil {
-				progressMsgID = int32(m.ID)
-				lastEditAt = time.Now()
-				lastEditText = text
-			}
+		if closed {
 			return
 		}
-		if text == lastEditText {
-			return
-		}
-		minGap := 1500 * time.Millisecond
-		if force {
-			minGap = 1100 * time.Millisecond
-		}
-		shouldEdit := time.Since(lastEditAt) > minGap
-		if shouldEdit {
-			b.client.EditMessage(chatID, progressMsgID, text, &telegram.SendOptions{ParseMode: telegram.HTML})
-			lastEditAt = time.Now()
-			lastEditText = text
+		switch {
+		case chunk == telegramDeliveryEvent:
+			sent = true
+		case chunk == "__FOLLOWUP__\n", chunk == "__DEQUEUED__\n",
+			strings.HasPrefix(chunk, "__QUEUED:"), strings.HasPrefix(chunk, "__COMMENTARY:"),
+			strings.HasPrefix(chunk, "__TOOL_CALL:"), strings.HasPrefix(chunk, "__TOOL_RESULT:"):
+		default:
+			final = chunk
 		}
 	}
-
-	onChunk := func(chunk string) {
-		// __COMMENTARY:<text>__\n — the model's prose around tool calls.
-		if after, ok := strings.CutPrefix(chunk, "__COMMENTARY:"); ok {
-			text := strings.TrimSuffix(after, "__\n")
-			text = strings.TrimSpace(text)
-			if text == "" {
+	var once sync.Once
+	done := func() {
+		once.Do(func() {
+			progress.finish()
+			mu.Lock()
+			closed = true
+			delivered, text := sent, cleanResultForTelegram(final)
+			mu.Unlock()
+			clearProgressMsg(senderID)
+			if delivered || text == "" {
+				if statusID != 0 {
+					_, _ = b.client.DeleteMessages(chatID, []int32{statusID})
+				}
 				return
 			}
-			mu.Lock()
-			commentary = append(commentary, text)
-			mu.Unlock()
-			editProgress(false)
-			return
-		}
-		// __TOOL_CALL:<id>\x1f<label>__\n  (unit-separator delimited so labels can contain '|')
-		if after, ok := strings.CutPrefix(chunk, "__TOOL_CALL:"); ok {
-			raw := strings.TrimSuffix(after, "__\n")
-			id, label, found := strings.Cut(raw, "\x1f")
-			if !found {
-				id, label, _ = strings.Cut(raw, "|")
-			}
-			mu.Lock()
-			steps = append(steps, stepEntry{id: id, label: label, status: "running"})
-			mu.Unlock()
-			editProgress(false)
-			return
-		}
-		// __TOOL_RESULT:<id>\x1f<label>\x1f<status>__\n
-		if after, ok := strings.CutPrefix(chunk, "__TOOL_RESULT:"); ok {
-			raw := strings.TrimSuffix(after, "__\n")
-			parts := strings.SplitN(raw, "\x1f", 3)
-			if len(parts) < 3 {
-				parts = strings.SplitN(raw, "|", 3)
-				if len(parts) < 3 {
+			if mayAlreadyHaveReply && statusID == 0 {
+				if existing, err := b.existingTelegramReply(chatID, int32(replyToMsgID)); err == nil && existing != 0 {
+					log.Printf("[TG] suppressed second reply peer=%d parent=%d existing=%d", chatID, replyToMsgID, existing)
 					return
 				}
 			}
-			id, label, statusRaw := parts[0], parts[1], parts[2]
-
-			hasErr := false
-			mu.Lock()
-			if statusRaw == "ok" && isTGSendTool(label) {
-				sentDirect = true
+			if explanation, ok := strings.CutPrefix(text, "[MAX_ITERATIONS]"); ok {
+				text = strings.TrimSpace(explanation) + "\n\n<i>Reached the step limit. Would you like to continue?</i>"
+				opts.ReplyMarkup = telegramStepLimitButtons()
 			}
-			// Match by id first (more reliable across parallel calls), fall back to label.
-			matched := false
-			for i := len(steps) - 1; i >= 0; i-- {
-				if steps[i].status != "running" {
-					continue
-				}
-				if (id != "" && steps[i].id == id) || steps[i].label == label {
-					if statusRaw == "ok" {
-						steps[i].status = "done"
-					} else {
-						steps[i].status = "failed"
-						steps[i].errMsg = strings.TrimPrefix(statusRaw, "err:")
-						hasErr = true
-					}
-					matched = true
-					break
-				}
+			chunks := splitTelegramHTML(telegramHTML(text), 3800)
+			err := deliverTelegramReply(chunks, statusID, opts,
+				func(id int32, chunk string, part *telegram.SendOptions) error {
+					return editTelegramChunk(b.client, chatID, id, chunk, part)
+				},
+				func(chunk string, part *telegram.SendOptions) error {
+					_, err := sendTelegramChunk(b.client, chatID, chunk, part)
+					return err
+				})
+			if err != nil {
+				log.Printf("[TG] final delivery failed peer=%d msg=%d: %v", chatID, replyToMsgID, err)
+			} else {
+				log.Printf("[TG] delivered final peer=%d msg=%d parts=%d", chatID, replyToMsgID, len(chunks))
 			}
-			_ = matched
-			mu.Unlock()
-			editProgress(hasErr)
-			return
-		}
-
-		// Strip \x00PROGRESS:...\x00 markers (from web UI progress tool)
-		for {
-			start := strings.Index(chunk, "\x00PROGRESS:")
-			if start == -1 {
-				break
-			}
-			end := strings.Index(chunk[start+1:], "\x00")
-			if end == -1 {
-				chunk = chunk[:start]
-				break
-			}
-			chunk = chunk[:start] + chunk[start+1+end+1:]
-		}
-
-		chunk = strings.TrimSpace(chunk)
-		if chunk == "" {
-			return
-		}
-		mu.Lock()
-		finalBuf.WriteString(chunk)
-		finalBuf.WriteString("\n")
-		mu.Unlock()
-	}
-
-	flush := func() {}
-
-	var doneOnce sync.Once
-	done := func() {
-		doneOnce.Do(func() {
-			doneImpl(b, chatID, replyToMsgID, senderID, &progressMsgID, &finalBuf, &sentDirect, &mu)
 		})
 	}
-	return onChunk, flush, done
+	return onChunk, func() {}, done
 }
 
-func splitAtSafeBoundary(s string, maxLen int) (string, string) {
-	if len(s) <= maxLen {
-		return s, ""
+func finishTelegramTurn(onChunk func(string), done func(), result string, err error) {
+	defer done()
+	if err == nil {
+		if result != "" {
+			onChunk(result)
+		}
+		return
 	}
-	tryAt := func(sep string) (int, bool) {
-		idx := maxLen
-		for {
-			cut := strings.LastIndex(s[:idx], sep)
-			if cut < 100 {
-				return 0, false
-			}
-			if balancedTags(s[:cut]) {
-				return cut, true
-			}
-			idx = cut
-		}
-	}
-	if cut, ok := tryAt("\n\n"); ok {
-		return s[:cut], s[cut:]
-	}
-	if cut, ok := tryAt("\n"); ok {
-		return s[:cut], s[cut:]
-	}
-	if cut, ok := tryAt(" "); ok {
-		return s[:cut], s[cut:]
-	}
-	window := s[:maxLen]
-	if lastClose := strings.LastIndex(window, ">"); lastClose >= 100 && balancedTags(s[:lastClose+1]) {
-		return s[:lastClose+1], s[lastClose+1:]
-	}
-	return s[:maxLen], s[maxLen:]
-}
-
-func balancedTags(s string) bool {
-	open, closeCount := 0, 0
-	for i := 0; i < len(s); i++ {
-		if s[i] != '<' {
-			continue
-		}
-		end := strings.IndexByte(s[i:], '>')
-		if end < 0 {
-			return false
-		}
-		if i+1 < len(s) && s[i+1] == '/' {
-			closeCount++
-		} else {
-			open++
-		}
-		i += end
-	}
-	return open == closeCount
-}
-
-func doneImpl(
-	b *TelegramBot,
-	chatID int64,
-	replyToMsgID int64,
-	senderID string,
-	progressMsgIDPtr *int32,
-	finalBuf *strings.Builder,
-	sentDirectPtr *bool,
-	mu *sync.Mutex,
-) {
-	{
-		clearProgressMsg(senderID)
-
-		mu.Lock()
-		msgID := *progressMsgIDPtr
-		result := strings.TrimSpace(finalBuf.String())
-		alreadySent := *sentDirectPtr
-		mu.Unlock()
-
-		const maxLen = 3800
-		editOpts := &telegram.SendOptions{ParseMode: telegram.HTML}
-
-		if result == "" {
-			if msgID != 0 {
-				if alreadySent {
-					_, _ = b.client.DeleteMessages(chatID, []int32{int32(msgID)})
-				} else {
-					b.client.EditMessage(chatID, msgID, "<i>(empty reply)</i>", editOpts)
-				}
-			}
-			return
-		}
-
-		if alreadySent {
-			normalizedResult := strings.TrimSpace(stripMarkdown(result))
-			if normalizedResult == "" || reTrailingAck.MatchString(normalizedResult) {
-				if msgID != 0 {
-					_, _ = b.client.DeleteMessages(chatID, []int32{int32(msgID)})
-				}
-				return
-			}
-		}
-
-		result = stripMarkdown(result)
-
-		if msgID != 0 && len(result) <= maxLen {
-			if _, err := b.client.EditMessage(chatID, msgID, result, editOpts); err == nil {
-				return
-			}
-		}
-
-		first := true
-		for len(result) > 0 {
-			chunk := result
-			if len(chunk) > maxLen {
-				head, tail := splitAtSafeBoundary(result, maxLen)
-				chunk = head
-				result = strings.TrimSpace(tail)
-			} else {
-				result = ""
-			}
-			if first && msgID != 0 {
-				if _, err := b.client.EditMessage(chatID, msgID, chunk, editOpts); err == nil {
-					first = false
-					continue
-				}
-				msgID = 0
-			}
-			b.safeSendText(chatID, replyToMsgID, chunk)
-			first = false
-		}
+	if !errors.Is(err, context.Canceled) {
+		log.Printf("[TG] agent error: %v", err)
+		onChunk(friendlyErrorMessage(err))
 	}
 }
 
 func transcribeAudio(filePath string) (string, error) {
+	apiKey := strings.TrimSpace(os.Getenv("GOOGLE_SPEECH_API_KEY"))
+	if apiKey == "" {
+		return "", errors.New("GOOGLE_SPEECH_API_KEY is required for audio transcription")
+	}
+
 	flacPath := filePath + ".flac"
 	cmd := exec.Command("ffmpeg", "-y", "-i", filePath, "-ar", "16000", "-ac", "1", "-c:a", "flac", flacPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -1435,8 +1074,8 @@ func transcribeAudio(filePath string) (string, error) {
 		return "", fmt.Errorf("failed to read flac file: %w", err)
 	}
 
-	url := "https://www.google.com/speech-api/v2/recognize?client=chromium&lang=en-US&key=REDACTED_GOOGLE_API_KEY"
-	req, err := http.NewRequest("POST", url, bytes.NewReader(flacBytes))
+	endpoint := "https://www.google.com/speech-api/v2/recognize?client=chromium&lang=en-US&key=" + url.QueryEscape(apiKey)
+	req, err := http.NewRequest("POST", endpoint, bytes.NewReader(flacBytes))
 	if err != nil {
 		return "", err
 	}
@@ -1445,6 +1084,10 @@ func transcribeAudio(filePath string) (string, error) {
 	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
 		return "", fmt.Errorf("google stt request: %w", err)
 	}
 	defer resp.Body.Close()
@@ -1510,7 +1153,13 @@ func (b *TelegramBot) handleReset(m *telegram.NewMessage) error {
 	if !IsSudo(userID) {
 		return nil
 	}
-	GetOrCreateAgentSession(userID).Reset()
+	s := GetOrCreateAgentSession(telegramSessionKey(userID, m.ChatID()))
+	if !s.turnMu.TryLock() {
+		_, err := m.Reply("Use /clearqueue to remove waiting requests; reset when the active task finishes.")
+		return err
+	}
+	s.Reset()
+	s.turnMu.Unlock()
 	_, err := m.Reply("Conversation cleared.")
 	return err
 }
@@ -1520,7 +1169,7 @@ func (b *TelegramBot) handleStatus(m *telegram.NewMessage) error {
 	if !IsSudo(userID) {
 		return nil
 	}
-	s := GetOrCreateAgentSession(userID)
+	s := GetOrCreateAgentSession(telegramSessionKey(userID, m.ChatID()))
 	_, err := m.Reply(fmt.Sprintf(
 		"History: %d msgs | Model: %s | Tools: %d",
 		s.HistoryLen(), s.model, len(GlobalRegistry.List()),
@@ -1654,6 +1303,11 @@ func buildSettingsMenu() (string, *telegram.ReplyInlineMarkup) {
 	keyStatus := "❌ no key"
 	if provider == "zai" {
 		keyStatus = "✅ built-in"
+	} else if provider == "codebuddy" {
+		keyStatus = "❌ sign in at /codebuddy"
+		if model.CodeBuddyConnected() {
+			keyStatus = "✅ browser account connected"
+		}
 	} else if hasKey {
 		keyStatus = "✅ set"
 	}
@@ -1665,7 +1319,7 @@ func buildSettingsMenu() (string, *telegram.ReplyInlineMarkup) {
 			"API Key: %s\n"+
 			"Max Tokens: <b>%d</b>\n"+
 			"Temperature: <b>%.2f</b>",
-		provider, ps.Model, keyStatus, ps.MaxTokens, ps.Temperature,
+		model.ProviderLabel(provider), ps.Model, keyStatus, ps.MaxTokens, ps.Temperature,
 	)
 
 	kb := telegram.NewKeyboard()
@@ -1691,11 +1345,11 @@ func (b *TelegramBot) handleSettingsCallbackData(c *telegram.CallbackQuery, raw 
 	case sub == "provider":
 		text := "🔌 <b>Select Provider</b>"
 		kb := telegram.NewKeyboard()
-		var row []telegram.KeyboardButton
+		var row []telegram.KeyboardInlineButton
 		for i, p := range model.KnownProviders {
-			label := p
+			label := model.ProviderLabel(p)
 			if p == provider {
-				label = "✅ " + p
+				label = "✅ " + model.ProviderLabel(p)
 			}
 			row = append(row, telegram.Button.Data(label, "__SET:setprov:"+p))
 			if len(row) == 2 || i == len(model.KnownProviders)-1 {
@@ -1726,7 +1380,7 @@ func (b *TelegramBot) handleSettingsCallbackData(c *telegram.CallbackQuery, raw 
 		text := fmt.Sprintf("📊 <b>Max Tokens</b> (current: %d)", cur)
 		kb := telegram.NewKeyboard()
 		presets := []int{2048, 4096, 8192, 16384, 32768}
-		var row []telegram.KeyboardButton
+		var row []telegram.KeyboardInlineButton
 		for i, v := range presets {
 			label := fmt.Sprintf("%d", v)
 			if v == cur {
@@ -1746,7 +1400,7 @@ func (b *TelegramBot) handleSettingsCallbackData(c *telegram.CallbackQuery, raw 
 		text := fmt.Sprintf("🌡 <b>Temperature</b> (current: %.2f)", cur)
 		kb := telegram.NewKeyboard()
 		presets := []float64{0.0, 0.3, 0.5, 0.7, 1.0, 1.2}
-		var row []telegram.KeyboardButton
+		var row []telegram.KeyboardInlineButton
 		for i, v := range presets {
 			label := fmt.Sprintf("%.1f", v)
 			if v == cur {

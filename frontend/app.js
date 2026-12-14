@@ -401,32 +401,33 @@ document.addEventListener('DOMContentLoaded', () => {
         scrollToBottom();
     }
 
-    function insertToolBlock(container, toolName) {
+    function insertToolBlock(container, event) {
         const block = document.createElement('div');
-        block.className = `tool-block running tool-${toolName}`;
-        block.innerHTML = `
-            <div class="tool-icon">
-                <div class="spinner"></div>
-            </div>
-            <div class="tool-text">Running tool '${toolName}'...</div>
-        `;
+        block.className = 'tool-block running';
+        block.dataset.callId = event.id;
+        const icon = document.createElement('div');
+        icon.className = 'tool-icon';
+        icon.innerHTML = '<div class="spinner"></div>';
+        const label = document.createElement('div');
+        label.className = 'tool-text';
+        label.textContent = `Running ${event.name}...`;
+        block.append(icon, label);
         container.appendChild(block);
         scrollToBottom();
-        return block;
     }
 
-    function finishToolBlock(container, toolName) {
-        const block = container.querySelector(`.tool-block.running.tool-${toolName}`);
-        if (block) {
-            block.classList.remove('running');
-            block.innerHTML = `
-                <div class="tool-icon">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--accent-color)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>
-                </div>
-                <div class="tool-text">Finished '${toolName}'</div>
-            `;
-            scrollToBottom();
-        }
+    function finishToolBlock(container, event) {
+        const block = Array.from(container.querySelectorAll('.tool-block.running'))
+            .find(item => item.dataset.callId === event.id);
+        if (!block) return;
+        block.classList.remove('running');
+        const failed = event.status !== 'ok';
+        block.classList.toggle('failed', failed);
+        block.querySelector('.tool-icon').textContent = failed ? '!' : '';
+        block.querySelector('.tool-text').textContent = failed
+            ? `${event.name}: ${event.status.replace(/^err:/, '')}`
+            : `Finished ${event.name}`;
+        scrollToBottom();
     }
 
     async function sendMessage() {
@@ -463,7 +464,7 @@ document.addEventListener('DOMContentLoaded', () => {
         let rawMarkdown = "";
 
         try {
-            const response = await fetch('/api/chat', {
+            const request = () => fetch('/api/chat', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
@@ -475,90 +476,77 @@ document.addEventListener('DOMContentLoaded', () => {
                 })
             });
 
-            if (!response.ok) {
-                if (response.status === 401) {
-                    if (await refreshAccessToken()) {
-                        return sendMessage();  // Retry
+            let response = await request();
+            if (response.status === 401 && await refreshAccessToken()) response = await request();
+            if (!response.ok) throw new Error(`Request failed (${response.status})`);
+
+            for await (const data of readChatEvents(response.body)) {
+                if (data.type === 'queued' || data.type === 'started') {
+                    let note = content.querySelector('.queue-status');
+                    if (!note) { note = document.createElement('div'); note.className = 'queue-status tool-text'; content.appendChild(note); }
+                    note.textContent = data.type === 'queued' ? `Queued (${data.position} ahead).` : 'Starting your request.';
+                } else if (data.type === 'progress') {
+                    updateProgressBlock(content, data);
+                } else if (data.type === 'tool_call') {
+                    insertToolBlock(content, data);
+                } else if (data.type === 'tool_result') {
+                    finishToolBlock(content, data);
+                } else if (data.type === 'commentary') {
+                    if (!data.text) continue;
+                    const note = document.createElement('div');
+                    note.className = 'tool-text';
+                    note.textContent = data.text;
+                    content.appendChild(note);
+                } else if (data.type === 'chunk') {
+                    content.querySelector('.queue-status')?.remove();
+                    rawMarkdown += data.chunk;
+
+                    let textWrapper = content.querySelector('.markdown-text');
+                    if (!textWrapper) {
+                        textWrapper = document.createElement('div');
+                        textWrapper.className = 'markdown-text';
+                        content.appendChild(textWrapper);
                     }
-                }
-                throw new Error('Network error');
-            }
+                    textWrapper.innerHTML = DOMPurify.sanitize(marked.parse(rawMarkdown));
 
-            const reader = response.body.getReader();
-            const decoder = new TextDecoder('utf-8');
+                    textWrapper.querySelectorAll('pre code').forEach((block) => {
+                        hljs.highlightElement(block);
+                    });
+                    textWrapper.querySelectorAll('pre').forEach((pre) => {
+                        if (!pre.querySelector('.copy-btn')) {
+                            const btn = document.createElement('button');
+                            btn.className = 'copy-btn';
+                            btn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg> Copy';
+                            pre.appendChild(btn);
 
-            while (true) {
-                const { value, done } = await reader.read();
-                if (done) break;
-
-                const chunk = decoder.decode(value, { stream: true });
-                const lines = chunk.split('\n');
-
-                for (const line of lines) {
-                    if (line.startsWith('data: ')) {
-                        const dataStr = line.replace('data: ', '');
-                        if (dataStr === '[DONE]') break;
-                        try {
-                            const data = JSON.parse(dataStr);
-
-                            if (data.type === 'progress') {
-                                updateProgressBlock(content, data);
-                            } else if (data.type === 'tool_call') {
-                                insertToolBlock(content, data.name);
-                            } else if (data.type === 'tool_result') {
-                                finishToolBlock(content, data.name);
-                            } else if (data.type === 'chunk') {
-                                rawMarkdown += data.chunk;
-
-                                let textWrapper = content.querySelector('.markdown-text');
-                                if (!textWrapper) {
-                                    textWrapper = document.createElement('div');
-                                    textWrapper.className = 'markdown-text';
-                                    content.appendChild(textWrapper);
+                            btn.addEventListener('click', () => {
+                                const code = pre.querySelector('code');
+                                if (code) {
+                                    navigator.clipboard.writeText(code.innerText).then(() => {
+                                        const originalHtml = btn.innerHTML;
+                                        btn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg> Copied!';
+                                        setTimeout(() => btn.innerHTML = originalHtml, 2000);
+                                    });
                                 }
-                                textWrapper.innerHTML = DOMPurify.sanitize(marked.parse(rawMarkdown));
-
-                                textWrapper.querySelectorAll('pre code').forEach((block) => {
-                                    hljs.highlightElement(block);
-                                });
-                                textWrapper.querySelectorAll('pre').forEach((pre) => {
-                                    if (!pre.querySelector('.copy-btn')) {
-                                        const btn = document.createElement('button');
-                                        btn.className = 'copy-btn';
-                                        btn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg> Copy';
-                                        pre.appendChild(btn);
-
-                                        btn.addEventListener('click', () => {
-                                            const code = pre.querySelector('code');
-                                            if (code) {
-                                                navigator.clipboard.writeText(code.innerText).then(() => {
-                                                    const originalHtml = btn.innerHTML;
-                                                    btn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg> Copied!';
-                                                    setTimeout(() => btn.innerHTML = originalHtml, 2000);
-                                                });
-                                            }
-                                        });
-                                    }
-                                });
-                                scrollToBottom();
-                            } else if (data.type === 'error') {
-                                const errDiv = document.createElement('div');
-                                errDiv.style.color = "red";
-                                errDiv.textContent = "**Error:** " + data.error;
-                                content.appendChild(errDiv);
-                                scrollToBottom();
-                            }
-                        } catch (e) {
+                            });
                         }
-                    }
+                    });
+                    scrollToBottom();
+                } else if (data.type === 'error') {
+                    const errDiv = document.createElement('div');
+                    errDiv.style.color = "red";
+                    errDiv.textContent = "**Error:** " + data.error;
+                    content.appendChild(errDiv);
+                    scrollToBottom();
                 }
+
             }
 
         } catch (error) {
             console.error('Failed to get response:', error);
             const errP = document.createElement('p');
             errP.style.color = 'red';
-            errP.textContent = 'Connection to backend lost.';
+            errP.textContent = error.message || 'Connection to backend lost.';
             content.appendChild(errP);
         }
     }

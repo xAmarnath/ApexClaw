@@ -3,7 +3,6 @@ module apexclaw
 go 1.25.0
 
 require (
-	github.com/amarnathcjd/gogram v1.7.7-0.20260619094121-b7d19b177885
 	github.com/charmbracelet/bubbles v0.20.0
 	github.com/charmbracelet/bubbletea v1.1.0
 	github.com/charmbracelet/lipgloss v0.13.0
@@ -14,9 +13,11 @@ require (
 	github.com/mattn/go-sqlite3 v1.14.34
 	github.com/mdp/qrterminal/v3 v3.2.1
 	github.com/robfig/cron/v3 v3.0.1
+	github.com/xAmarnath/gogram v1.8.0-beta.16.0.20261205084943-7b27187861e2
 	go.mau.fi/whatsmeow v0.0.0-20260227112304-c9652e4448a2
 	golang.org/x/net v0.50.0
 	google.golang.org/protobuf v1.36.11
+	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (

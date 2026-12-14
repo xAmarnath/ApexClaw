@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -40,6 +41,9 @@ var WebFetch = &ToolDef{
 			return fmt.Sprintf("Error fetching URL: %v", err)
 		}
 		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return fmt.Sprintf("Error: page returned HTTP %d.", resp.StatusCode)
+		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
 		if err != nil {
 			return fmt.Sprintf("Error reading body: %v", err)
@@ -51,14 +55,18 @@ var WebFetch = &ToolDef{
 
 var WebSearch = &ToolDef{
 	Name:        "web_search",
-	Description: "Search the web using DuckDuckGo and return top results",
+	Description: "Search the public web and return source links and excerpts. For straightforward questions, answer from the first relevant results.",
 	Args: []ToolArg{
 		{Name: "query", Type: ArgString, Description: "Search query string", Required: true},
 	},
 	Execute: func(args map[string]any) string {
-		query := String(args, "query")
+		query := strings.TrimSpace(String(args, "query"))
 		if query == "" {
 			return "Error: query is required"
+		}
+
+		if key := strings.TrimSpace(os.Getenv("TAVILY_API_KEY")); key != "" {
+			return searchTavily(query, key)
 		}
 
 		apiURL := fmt.Sprintf(
@@ -71,11 +79,17 @@ var WebSearch = &ToolDef{
 		req.Header.Set("User-Agent", "ApexClaw/1.0")
 		resp, err := client.Do(req)
 		if err != nil {
-			return fmt.Sprintf("Search error: %v", err)
+			return fmt.Sprintf("Error: search failed: %v", err)
 		}
 		defer resp.Body.Close()
 
-		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Sprintf("Error: search returned HTTP %d.", resp.StatusCode)
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+		if err != nil {
+			return "Error: could not read search results."
+		}
 
 		var result struct {
 			AbstractText  string `json:"AbstractText"`
@@ -88,7 +102,7 @@ var WebSearch = &ToolDef{
 		}
 
 		if err := json.Unmarshal(body, &result); err != nil {
-			return fmt.Sprintf("Error parsing results: %v", err)
+			return fmt.Sprintf("Error: could not parse search results: %v", err)
 		}
 
 		var sb strings.Builder
@@ -112,7 +126,7 @@ var WebSearch = &ToolDef{
 
 		out := strings.TrimSpace(sb.String())
 		if out == fmt.Sprintf("Search: %s", query) {
-			return "No results found. Try a different query."
+			return "Error: no relevant web search results were found."
 		}
 		return out
 	},

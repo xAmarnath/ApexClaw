@@ -24,7 +24,7 @@ type ProviderSettings struct {
 
 // AppSettings is the top-level persisted settings file.
 type AppSettings struct {
-	Provider string                      `json:"provider"` // zai|nvidia|openrouter|groq
+	Provider  string                      `json:"provider"` // zai|nvidia|openrouter|groq|codebuddy
 	Providers map[string]ProviderSettings `json:"providers"`
 }
 
@@ -35,6 +35,14 @@ var (
 )
 
 var providerDefaults = map[string]ProviderSettings{
+	"codebuddy": {
+		Model:           "deepseek-v4.1-flash",
+		MaxTokens:       8192,
+		Temperature:     0.7,
+		TopP:            0.95,
+		Stream:          true,
+		ReasoningEffort: "high",
+	},
 	"zai": {
 		Model:       "GLM-4.7",
 		MaxTokens:   8192,
@@ -71,6 +79,7 @@ var providerDefaults = map[string]ProviderSettings{
 
 // KnownModels lists selectable models per provider.
 var KnownModels = map[string][]string{
+	"codebuddy": {"deepseek-v4.1-flash"},
 	"zai": {
 		"GLM-4.7", "GLM-4.6", "GLM-4.5", "GLM-4.5-Air",
 		"GLM-4.7-thinking", "GLM-4.7-search", "GLM-4.6-thinking",
@@ -97,7 +106,14 @@ var KnownModels = map[string][]string{
 	},
 }
 
-var KnownProviders = []string{"zai", "nvidia", "openrouter", "groq"}
+var KnownProviders = []string{"zai", "nvidia", "openrouter", "groq", "codebuddy"}
+
+func ProviderLabel(provider string) string {
+	if provider == "codebuddy" {
+		return "CODEBUDDY"
+	}
+	return provider
+}
 
 func loadSettings() *AppSettings {
 	s := &AppSettings{
@@ -182,8 +198,8 @@ func getSettings() *AppSettings {
 
 func saveSettings() {
 	settingsMu.RLock()
+	defer settingsMu.RUnlock()
 	s := appSettings
-	settingsMu.RUnlock()
 	if s == nil {
 		return
 	}
@@ -202,13 +218,18 @@ func saveSettings() {
 
 // GetActiveProvider returns the currently selected provider.
 func GetActiveProvider() string {
-	return getSettings().Provider
+	s := getSettings()
+	settingsMu.RLock()
+	defer settingsMu.RUnlock()
+	return s.Provider
 }
 
 // GetProviderSettings returns settings for the active (or given) provider.
 func GetProviderSettings(provider string) ProviderSettings {
 	s := getSettings()
+	settingsMu.RLock()
 	ps, ok := s.Providers[provider]
+	settingsMu.RUnlock()
 	if !ok {
 		if d, ok := providerDefaults[provider]; ok {
 			return d
@@ -228,8 +249,8 @@ func GetProviderSettings(provider string) ProviderSettings {
 
 // SetProvider changes the active provider and persists.
 func SetProvider(provider string) {
-	settingsMu.Lock()
 	s := getSettings()
+	settingsMu.Lock()
 	s.Provider = provider
 	settingsMu.Unlock()
 	saveSettings()
@@ -237,8 +258,8 @@ func SetProvider(provider string) {
 
 // SetProviderModel changes the model for the given provider and persists.
 func SetProviderModel(provider, model string) {
-	settingsMu.Lock()
 	s := getSettings()
+	settingsMu.Lock()
 	ps := s.Providers[provider]
 	ps.Model = model
 	s.Providers[provider] = ps
@@ -248,8 +269,8 @@ func SetProviderModel(provider, model string) {
 
 // UpdateProviderSettings applies a partial update and persists.
 func UpdateProviderSettings(provider string, fn func(*ProviderSettings)) {
-	settingsMu.Lock()
 	s := getSettings()
+	settingsMu.Lock()
 	ps := s.Providers[provider]
 	fn(&ps)
 	s.Providers[provider] = ps
@@ -259,8 +280,7 @@ func UpdateProviderSettings(provider string, fn func(*ProviderSettings)) {
 
 // GetActiveModel returns the model for the active provider.
 func GetActiveModel(fallback string) string {
-	s := getSettings()
-	ps := GetProviderSettings(s.Provider)
+	ps := GetProviderSettings(GetActiveProvider())
 	if ps.Model != "" {
 		return ps.Model
 	}

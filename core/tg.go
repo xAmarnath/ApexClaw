@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/amarnathcjd/gogram/telegram"
+	"github.com/xAmarnath/gogram/telegram"
 )
 
 var reRichStripTag = regexp.MustCompile(`</?[a-zA-Z][^>]*>`)
@@ -40,7 +40,12 @@ func TGSendFile(peer string, filePath, caption string, forceDocument bool) strin
 
 	opts := &telegram.MediaOptions{ForceDocument: forceDocument}
 	if caption != "" {
-		opts.Caption = caption
+		plain, err := prepareTelegramCaption(caption)
+		if err != nil {
+			return "Error: " + err.Error()
+		}
+		opts.Caption = plain
+		opts.ParseMode = "none"
 	}
 
 	var media any = filePath
@@ -69,7 +74,12 @@ func TGSendPhoto(peer string, pathOrFileID, caption string) string {
 
 	opts := &telegram.MediaOptions{}
 	if caption != "" {
-		opts.Caption = caption
+		plain, err := prepareTelegramCaption(caption)
+		if err != nil {
+			return "Error: " + err.Error()
+		}
+		opts.Caption = plain
+		opts.ParseMode = "none"
 	}
 
 	var media any = pathOrFileID
@@ -117,7 +127,8 @@ func TGSendMessage(
 		scheduleUnix = int32(t.Unix())
 	}
 
-	var sentMsgID int32
+	var sentMsgIDs []int32
+	var deliveryErr error
 
 	if forwardFrom != "" && len(forwardMsgIDs) > 0 {
 		fromID, err := TGResolvePeer(forwardFrom)
@@ -132,7 +143,9 @@ func TGSendMessage(
 			return fmt.Sprintf("Error forwarding: %v", err)
 		}
 		if len(msgs) > 0 {
-			sentMsgID = msgs[0].ID
+			for _, msg := range msgs {
+				sentMsgIDs = append(sentMsgIDs, msg.ID)
+			}
 		}
 	} else {
 		opts := &telegram.SendOptions{
@@ -150,12 +163,10 @@ func TGSendMessage(
 				opts.ReplyID = replyToID
 			}
 		}
-		msg, err := heartbeatTGClient.SendMessage(resolvedPeer, text, opts)
-		if err != nil {
-			return fmt.Sprintf("Error sending message: %v", err)
-		}
-		if msg != nil {
-			sentMsgID = msg.ID
+		msgs, err := sendTelegramText(heartbeatTGClient, resolvedPeer, text, opts)
+		deliveryErr = err
+		for _, msg := range msgs {
+			sentMsgIDs = append(sentMsgIDs, msg.ID)
 		}
 	}
 
@@ -165,7 +176,7 @@ func TGSendMessage(
 		}()
 	}
 
-	if selfDestructSeconds > 0 && sentMsgID > 0 {
+	if selfDestructSeconds > 0 && len(sentMsgIDs) > 0 {
 		fireDelay := time.Duration(selfDestructSeconds) * time.Second
 		if scheduleUnix > 0 {
 			until := time.Until(time.Unix(int64(scheduleUnix), 0))
@@ -173,15 +184,18 @@ func TGSendMessage(
 				fireDelay = until + time.Duration(selfDestructSeconds)*time.Second
 			}
 		}
-		msgID := sentMsgID
+		msgIDs := append([]int32(nil), sentMsgIDs...)
 		time.AfterFunc(fireDelay, func() {
 			if heartbeatTGClient == nil {
 				return
 			}
-			heartbeatTGClient.DeleteMessages(resolvedPeer, []int32{msgID})
+			heartbeatTGClient.DeleteMessages(resolvedPeer, msgIDs)
 		})
 	}
 
+	if deliveryErr != nil {
+		return fmt.Sprintf("Error sending message: %v", deliveryErr)
+	}
 	return ""
 }
 
@@ -273,11 +287,11 @@ func tgSendRaw(chatID int64, text string) int32 {
 	if heartbeatTGClient == nil {
 		return 0
 	}
-	msg, err := heartbeatTGClient.SendMessage(chatID, text, &telegram.SendOptions{ParseMode: telegram.HTML})
-	if err != nil || msg == nil {
+	msgs, err := sendTelegramText(heartbeatTGClient, chatID, text, &telegram.SendOptions{ParseMode: telegram.HTML})
+	if err != nil || len(msgs) == 0 {
 		return 0
 	}
-	return msg.ID
+	return msgs[0].ID
 }
 
 // tgEditRaw edits a message in a chat by int64 ID.
@@ -285,7 +299,7 @@ func tgEditRaw(chatID int64, msgID int32, text string) {
 	if heartbeatTGClient == nil {
 		return
 	}
-	heartbeatTGClient.EditMessage(chatID, msgID, text, &telegram.SendOptions{ParseMode: telegram.HTML})
+	editTelegramText(heartbeatTGClient, chatID, msgID, text, nil)
 }
 
 // tgDeleteRaw deletes a message in a chat by int64 ID.
@@ -309,7 +323,12 @@ func TGSendPhotoURL(peer string, photoURL, caption string) string {
 
 	opts := &telegram.MediaOptions{}
 	if caption != "" {
-		opts.Caption = caption
+		plain, err := prepareTelegramCaption(caption)
+		if err != nil {
+			return "Error: " + err.Error()
+		}
+		opts.Caption = plain
+		opts.ParseMode = "none"
 	}
 	if _, err := heartbeatTGClient.SendMedia(resolvedPeer, photoURL, opts); err != nil {
 		return fmt.Sprintf("Error sending photo: %v", err)
@@ -334,7 +353,12 @@ func TGSendAlbumURLs(peer string, photoURLs []string, caption string) string {
 	if len(photoURLs) == 1 {
 		opts := &telegram.MediaOptions{}
 		if caption != "" {
-			opts.Caption = caption
+			plain, err := prepareTelegramCaption(caption)
+			if err != nil {
+				return "Error: " + err.Error()
+			}
+			opts.Caption = plain
+			opts.ParseMode = "none"
 		}
 		if _, err := heartbeatTGClient.SendMedia(resolvedPeer, photoURLs[0], opts); err != nil {
 			return fmt.Sprintf("Error sending photo: %v", err)
@@ -344,7 +368,12 @@ func TGSendAlbumURLs(peer string, photoURLs []string, caption string) string {
 
 	opts := &telegram.MediaOptions{}
 	if caption != "" {
-		opts.Caption = caption
+		plain, err := prepareTelegramCaption(caption)
+		if err != nil {
+			return "Error: " + err.Error()
+		}
+		opts.Caption = plain
+		opts.ParseMode = "none"
 	}
 
 	_, err = heartbeatTGClient.SendAlbum(resolvedPeer, photoURLs, opts)
@@ -749,7 +778,7 @@ func TGBroadcast(peers []string, text string) string {
 			failed++
 			continue
 		}
-		if _, err := heartbeatTGClient.SendMessage(chatID, text, &telegram.SendOptions{ParseMode: telegram.HTML}); err != nil {
+		if _, err := sendTelegramText(heartbeatTGClient, chatID, text, &telegram.SendOptions{ParseMode: telegram.HTML}); err != nil {
 			log.Printf("[TG] broadcast error to %d: %v", chatID, err)
 			failed++
 		} else {
@@ -813,7 +842,7 @@ func TGEditMessage(peer string, msgID int32, newText string) string {
 		return fmt.Sprintf("Error resolving peer: %v", err)
 	}
 
-	_, err = heartbeatTGClient.EditMessage(chatID, msgID, newText, &telegram.SendOptions{ParseMode: telegram.HTML})
+	err = editTelegramText(heartbeatTGClient, chatID, msgID, newText, nil)
 	if err != nil {
 		return fmt.Sprintf("Error editing message: %v", err)
 	}
@@ -831,7 +860,7 @@ func TGSendMessageWithButtons(peer string, text string, kb *telegram.ReplyInline
 		return fmt.Sprintf("Error resolving peer: %v", err)
 	}
 
-	_, err = heartbeatTGClient.SendMessage(chatID, text, &telegram.SendOptions{
+	_, err = sendTelegramText(heartbeatTGClient, chatID, text, &telegram.SendOptions{
 		ReplyMarkup: kb,
 	})
 	if err != nil {
@@ -927,7 +956,12 @@ func TGSendAlbum(peer string, paths []string, caption string) string {
 	}
 	opts := &telegram.MediaOptions{}
 	if caption != "" {
-		opts.Caption = caption
+		plain, err := prepareTelegramCaption(caption)
+		if err != nil {
+			return "Error: " + err.Error()
+		}
+		opts.Caption = plain
+		opts.ParseMode = "none"
 	}
 	if _, err := heartbeatTGClient.SendAlbum(chatID, paths, opts); err != nil {
 		return fmt.Sprintf("Error sending album: %v", err)

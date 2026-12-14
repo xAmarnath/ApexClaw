@@ -153,6 +153,8 @@ func (c *Client) sendInternal(ctx context.Context, mdl string, messages []Messag
 	log.Printf("[MODEL] provider=%s model=%s msgs=%d", provider, active, len(messages))
 
 	switch provider {
+	case "codebuddy":
+		return c.sendInternalCodeBuddy(ctx, messages, files)
 	case "nvidia":
 		return c.sendInternalOpenAICompat(ctx, mdl, messages, files)
 	case "openrouter":
@@ -163,8 +165,6 @@ func (c *Client) sendInternal(ctx context.Context, mdl string, messages []Messag
 		return Message{}, fmt.Errorf("unsupported AI_PROVIDER: %s", provider)
 	}
 }
-
-const zaiMaxHistoryTurns = 8
 
 func (c *Client) sendInternalZAI(ctx context.Context, model string, messages []Message, files []*UpstreamFile) (Message, error) {
 	_ = model
@@ -183,9 +183,6 @@ func (c *Client) sendInternalZAI(ctx context.Context, model string, messages []M
 		if role == "user" || role == "assistant" {
 			convo = append(convo, m)
 		}
-	}
-	if len(convo) > zaiMaxHistoryTurns*2 {
-		convo = convo[len(convo)-zaiMaxHistoryTurns*2:]
 	}
 
 	content := buildZAIPrompt(sysText, convo)
@@ -365,11 +362,14 @@ func (c *Client) sendInternalGroq(ctx context.Context, model string, messages []
 	return Message{Role: "assistant", Content: content}, err
 }
 
-func toOpenAIMessages(messages []Message, imageURLs []string) []map[string]any {
+func toOpenAIMessages(messages []Message, imageURLs []string, nativeTools ...bool) []map[string]any {
 	out := make([]map[string]any, 0, len(messages))
 	lastUserIdx := -1
 	for i := len(messages) - 1; i >= 0; i-- {
 		if strings.EqualFold(strings.TrimSpace(messages[i].Role), "user") {
+			if len(nativeTools) > 0 && nativeTools[0] && strings.HasPrefix(messages[i].Content, "```tool_results\n") {
+				continue
+			}
 			lastUserIdx = i
 			break
 		}

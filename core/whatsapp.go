@@ -384,6 +384,13 @@ func (b *WhatsAppBot) newStreamHandler(chatID types.JID, senderID string) (func(
 	}
 
 	onChunk := func(chunk string) {
+		if strings.HasPrefix(chunk, "__QUEUED:") {
+			b.safeSendText(chatID, "Queued. I will reply when this request runs.")
+			return
+		}
+		if chunk == "__DEQUEUED__\n" || strings.HasPrefix(chunk, "__COMMENTARY:") {
+			return
+		}
 		if strings.HasPrefix(chunk, "__TOOL_CALL:") || strings.HasPrefix(chunk, "__TOOL_RESULT:") {
 			return
 		}

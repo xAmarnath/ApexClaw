@@ -64,6 +64,8 @@ func RegisterBuiltinTools(reg *ToolRegistry) {
 	tools.TGBroadcastFn = TGBroadcast
 	tools.TGGetMessageFn = TGGetMessage
 	tools.TGEditMessageFn = TGEditMessage
+	tools.TGCommentPeerFn = telegramObservedCommentPeer
+	tools.TGGetObservedThreadFn = telegramObservedThread
 	tools.SendTGMessageWithButtonsFn = TGSendMessageWithButtons
 	tools.SendTGRichFn = TGSendRich
 	tools.TGCreateInviteFn = TGCreateInvite

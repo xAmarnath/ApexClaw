@@ -7,16 +7,12 @@ import (
 	"strings"
 )
 
-// ToolCall is one parsed tool invocation emitted by the model.
 type ToolCall struct {
-	ID       string         // model-supplied correlation id (may be empty — agent assigns one)
-	Name     string         // tool name
-	Args     map[string]any // typed args, ready for the tool's Execute
-	ArgsJSON string         // JSON-encoded Args, for legacy code that expects a string blob
+	ID, Name  string
+	DependsOn []string
+	Args      map[string]any
+	ArgsJSON  string
 }
-
-// ToolResult is one tool execution's outcome, ready to embed in a
-// `tool_results` reply back to the model.
 type ToolResult struct {
 	ID     string `json:"id,omitempty"`
 	Name   string `json:"name,omitempty"`
@@ -24,340 +20,308 @@ type ToolResult struct {
 	Output string `json:"output,omitempty"`
 	Error  string `json:"error,omitempty"`
 }
+type callFence struct {
+	start, end int
+	kind, body string
+	closed     bool
+}
 
-var (
-	reToolCallsFence = regexp.MustCompile("(?is)```tool_calls\\s*\\n?(.*?)```")
-	reBodyFence      = regexp.MustCompile("(?is)```body:([A-Za-z0-9_\\-]+)\\s*\\n?(.*?)```")
-	reGenericFence   = regexp.MustCompile("(?is)```(?:json)?\\s*\\n?(\\{[\\s\\S]*?\\}|\\[[\\s\\S]*?\\])\\s*```")
-	rePlaceholder    = regexp.MustCompile(`^@@BODY:([A-Za-z0-9_\-]+)$`)
-	reTrailingComma  = regexp.MustCompile(`,(\s*[}\]])`)
-)
+var fenceStart = regexp.MustCompile("(?m)^[ \\t]*(`{3,}|~{3,})([^\\r\\n]*)\\r?\\n")
 
-// ParseToolCalls extracts every tool call from an assistant message.
-// Returns the parsed calls in source order plus any leftover prose
-// (text outside the tool_calls / body fences), trimmed.
-//
-// Accepted shapes (in priority order):
-//  1. ```tool_calls\n[ {name, args}, ... ]\n```  (preferred — explicit)
-//  2. ```tool_calls\n{"tool_calls":[...]}\n```   (dict form some models emit)
-//  3. ```json\n[ {name, args}, ... ]\n```         (generic JSON fence)
-//  4. Bare top-level JSON array or object        (last resort)
-//
-// Long string args may use the placeholder shape "@@BODY:<id>" which is
-// substituted with the contents of a paired ```body:<id>\n...\n``` fence
-// so the model doesn't have to escape large blobs inside JSON.
+// Close fences only on their own line; embedded backticks in JSON are data.
+func callFences(text string) []callFence {
+	var result []callFence
+	for offset := 0; offset < len(text); {
+		m := fenceStart.FindStringSubmatchIndex(text[offset:])
+		if m == nil {
+			break
+		}
+		start, bodyStart := offset+m[0], offset+m[1]
+		marker := text[offset+m[2] : offset+m[3]]
+		kind := strings.TrimSpace(text[offset+m[4] : offset+m[5]])
+		end, bodyEnd := len(text), len(text)
+		closed := false
+		for pos := bodyStart; pos < len(text); {
+			n := strings.IndexByte(text[pos:], '\n')
+			next := len(text)
+			if n >= 0 {
+				next = pos + n + 1
+			}
+			line := strings.TrimSpace(text[pos:next])
+			if len(line) >= len(marker) && strings.Trim(line, marker[:1]) == "" {
+				bodyEnd, end = pos, next
+				closed = true
+				break
+			}
+			pos = next
+		}
+		body := strings.TrimSuffix(strings.TrimSuffix(text[bodyStart:bodyEnd], "\n"), "\r")
+		result = append(result, callFence{start, end, kind, body, closed})
+		offset = end
+	}
+	return result
+}
 func ParseToolCalls(text string) ([]ToolCall, string) {
-	// Strip body fences first and remember their contents keyed by id.
+	calls, prose, err := ParseToolCallsDetailed(text)
+	if err != nil {
+		return nil, text
+	}
+	return calls, prose
+}
+
+// Reject an entire malformed batch instead of executing a valid prefix.
+func parseJSONToolCalls(text string) ([]ToolCall, string, error) {
+	fences := callFences(text)
 	bodies := map[string]string{}
-	work := reBodyFence.ReplaceAllStringFunc(text, func(m string) string {
-		sub := reBodyFence.FindStringSubmatch(m)
-		if len(sub) == 3 {
-			body := sub[2]
-			body = strings.TrimPrefix(body, "\r\n")
-			body = strings.TrimPrefix(body, "\n")
-			body = strings.TrimSuffix(body, "\n")
-			bodies[sub[1]] = body
+	explicit := false
+	for _, f := range fences {
+		if strings.EqualFold(f.kind, "tool_calls") {
+			explicit = true
 		}
-		return ""
-	})
-
+		if strings.HasPrefix(f.kind, "body:") {
+			id := strings.TrimPrefix(f.kind, "body:")
+			if !f.closed {
+				return nil, "", fmt.Errorf("body %q is incomplete; include its closing fence", id)
+			}
+			if _, exists := bodies[id]; exists {
+				return nil, "", fmt.Errorf("duplicate body ID %q", id)
+			}
+			bodies[id] = f.body
+		}
+	}
 	var calls []ToolCall
-	var consumed []string
-
-	// 1) Explicit tool_calls fences. Only consume the fence if parsing
-	// actually produced calls; otherwise leave the prose for downstream
-	// rendering so users see something instead of a silent blank.
-	if matches := reToolCallsFence.FindAllStringSubmatchIndex(work, -1); len(matches) > 0 {
-		for _, m := range matches {
-			body := work[m[2]:m[3]]
-			batch, err := parseJSONCalls(body)
-			if err != nil || len(batch) == 0 {
-				continue
-			}
-			calls = append(calls, batch...)
-			consumed = append(consumed, work[m[0]:m[1]])
+	consumed := map[int]bool{}
+	for i, f := range fences {
+		isExplicit := strings.EqualFold(f.kind, "tool_calls")
+		if !isExplicit && (explicit || (f.kind != "" && !strings.EqualFold(f.kind, "json")) || !looksLikeCalls(f.body)) {
+			continue
 		}
+		if !f.closed {
+			return nil, "", fmt.Errorf("incomplete tool-call fence; include the closing fence")
+		}
+		batch, err := decodeCalls(f.body)
+		if err != nil {
+			return nil, "", err
+		}
+		calls = append(calls, batch...)
+		consumed[i] = true
 	}
-
-	// 2) Generic ```json fence (only if explicit didn't match).
+	if len(fences) == 0 && looksLikeCalls(text) {
+		var err error
+		calls, err = decodeCalls(text)
+		if err != nil {
+			return nil, "", err
+		}
+		text = ""
+	}
 	if len(calls) == 0 {
-		for _, m := range reGenericFence.FindAllStringSubmatchIndex(work, -1) {
-			body := work[m[2]:m[3]]
-			batch, err := parseJSONCalls(body)
-			if err != nil || len(batch) == 0 {
-				continue
-			}
-			calls = append(calls, batch...)
-			consumed = append(consumed, work[m[0]:m[1]])
-		}
+		return nil, text, nil
 	}
-
-	// 3) Bare top-level JSON (no fences at all).
-	if len(calls) == 0 {
-		trimmed := strings.TrimSpace(work)
-		if strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{") {
-			if batch, err := parseJSONCalls(trimmed); err == nil && len(batch) > 0 {
-				calls = batch
-				consumed = append(consumed, trimmed)
-			}
-		}
+	if len(calls) > 16 {
+		return nil, "", fmt.Errorf("batch contains %d calls; maximum is 16", len(calls))
 	}
-
-	// Inline body placeholders into the args.
+	ids := map[string]bool{}
 	for i := range calls {
-		calls[i].Args = inlineBodies(calls[i].Args, bodies).(map[string]any)
-		if b, err := json.Marshal(calls[i].Args); err == nil {
-			calls[i].ArgsJSON = string(b)
-		} else {
-			calls[i].ArgsJSON = "{}"
+		if err := resolveBodies(calls[i].Args, bodies); err != nil {
+			return nil, "", err
+		}
+		if ids[calls[i].ID] {
+			return nil, "", fmt.Errorf("duplicate call ID %q", calls[i].ID)
+		}
+		if calls[i].ID == "" {
+			calls[i].ID = fmt.Sprintf("call_%d", i+1)
+		}
+		for ids[calls[i].ID] {
+			calls[i].ID += "_"
+		}
+		ids[calls[i].ID] = true
+		encoded, err := json.Marshal(calls[i].Args)
+		if err != nil {
+			return nil, "", fmt.Errorf("call %d has invalid arguments", i+1)
+		}
+		calls[i].ArgsJSON = string(encoded)
+	}
+	seen := map[string]bool{}
+	for _, call := range calls {
+		for _, dep := range call.DependsOn {
+			if !seen[dep] {
+				return nil, "", fmt.Errorf("call %q depends on %q, which must be an earlier call ID", call.ID, dep)
+			}
+		}
+		seen[call.ID] = true
+	}
+	var prose strings.Builder
+	pos := 0
+	for i, f := range fences {
+		if consumed[i] || strings.HasPrefix(f.kind, "body:") {
+			prose.WriteString(text[pos:f.start])
+			pos = f.end
 		}
 	}
-
-	// Compute commentary = original text minus the consumed fence regions
-	// and body fences.
-	commentary := text
-	for _, c := range consumed {
-		commentary = strings.Replace(commentary, c, "", 1)
-	}
-	commentary = reBodyFence.ReplaceAllString(commentary, "")
-	return calls, strings.TrimSpace(commentary)
+	prose.WriteString(text[pos:])
+	return calls, strings.TrimSpace(prose.String()), nil
 }
-
-// parseJSONCalls accepts an array of call objects or a dict wrapping such
-// an array, with a tolerant repair pass on parse failure.
-func parseJSONCalls(body string) ([]ToolCall, error) {
-	body = strings.TrimSpace(body)
-	body = strings.TrimPrefix(body, "json\n")
-	body = strings.TrimPrefix(body, "JSON\n")
-	body = strings.TrimSpace(body)
-	if body == "" {
-		return nil, fmt.Errorf("empty body")
+func looksLikeCalls(s string) bool {
+	t := strings.TrimSpace(s)
+	if !strings.HasPrefix(t, "{") && !strings.HasPrefix(t, "[") {
+		return false
 	}
-
-	try := func(s string) ([]ToolCall, error) {
-		// Array form: [ {...}, {...} ]
-		var arr []map[string]any
-		if err := json.Unmarshal([]byte(s), &arr); err == nil {
-			return callsFromArr(arr), nil
+	return strings.Contains(t, `"tool_calls"`) || strings.Contains(t, `"function"`) ||
+		((strings.Contains(t, `"name"`) || strings.Contains(t, `"tool"`)) &&
+			(strings.Contains(t, `"args"`) || strings.Contains(t, `"arguments"`) || strings.Contains(t, `"input"`) || strings.Contains(t, `"parameters"`)))
+}
+func decodeCalls(body string) ([]ToolCall, error) {
+	var value any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(body)), &value); err != nil {
+		if err = json.Unmarshal([]byte(repairCallJSON(body)), &value); err != nil {
+			return nil, fmt.Errorf("invalid tool-call JSON: %w", err)
 		}
-		// Dict form: {"tool_calls":[...]} / {"calls":[...]} / {"tools":[...]}
-		var obj map[string]any
-		if err := json.Unmarshal([]byte(s), &obj); err == nil {
-			for _, key := range []string{"tool_calls", "calls", "tools"} {
-				if v, ok := obj[key]; ok {
-					if list, ok := v.([]any); ok {
-						out := make([]map[string]any, 0, len(list))
-						for _, item := range list {
-							if m, ok := item.(map[string]any); ok {
-								out = append(out, m)
-							}
-						}
-						return callsFromArr(out), nil
-					}
+	}
+	if obj, ok := value.(map[string]any); ok {
+		wrapped := false
+		for _, key := range []string{"tool_calls", "calls", "tools"} {
+			if v, exists := obj[key]; exists {
+				value = v
+				wrapped = true
+				break
+			}
+		}
+		if !wrapped {
+			value = []any{obj}
+		}
+	}
+	arr, ok := value.([]any)
+	if !ok || len(arr) == 0 {
+		return nil, fmt.Errorf("expected a nonempty tool-call array")
+	}
+	calls := make([]ToolCall, 0, len(arr))
+	for i, entry := range arr {
+		obj, ok := entry.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("call %d must be an object", i+1)
+		}
+		id, _ := obj["id"].(string)
+		var deps []string
+		if raw, exists := obj["depends_on"]; exists {
+			list, ok := raw.([]any)
+			if !ok {
+				return nil, fmt.Errorf("call %d depends_on must be an array of IDs", i+1)
+			}
+			for _, v := range list {
+				dep, ok := v.(string)
+				if !ok || dep == "" {
+					return nil, fmt.Errorf("call %d has invalid dependency", i+1)
 				}
-			}
-			// Single call as a plain object.
-			if _, ok := obj["name"]; ok {
-				return callsFromArr([]map[string]any{obj}), nil
+				deps = append(deps, dep)
 			}
 		}
-		return nil, fmt.Errorf("not parseable as array or dict")
+		if nested, ok := obj["function"].(map[string]any); ok {
+			obj = nested
+		}
+		name := ""
+		for _, key := range []string{"name", "tool", "function"} {
+			if v, ok := obj[key].(string); ok && v != "" {
+				name = v
+				break
+			}
+		}
+		if name == "" {
+			return nil, fmt.Errorf("call %d is missing a tool name", i+1)
+		}
+		args := map[string]any{}
+		for _, key := range []string{"args", "arguments", "input", "parameters"} {
+			v, exists := obj[key]
+			if !exists {
+				continue
+			}
+			if str, ok := v.(string); ok {
+				if err := json.Unmarshal([]byte(str), &args); err != nil || args == nil {
+					return nil, fmt.Errorf("call %d arguments must encode an object", i+1)
+				}
+			} else if m, ok := v.(map[string]any); ok {
+				args = m
+			} else {
+				return nil, fmt.Errorf("call %d arguments must be an object", i+1)
+			}
+			break
+		}
+		calls = append(calls, ToolCall{ID: id, Name: name, Args: args, DependsOn: deps})
 	}
-
-	if calls, err := try(body); err == nil {
-		return calls, nil
-	}
-	if calls, err := try(tolerantFix(body)); err == nil {
-		return calls, nil
-	}
-	if calls := parsePerObjectFallback(body); len(calls) > 0 {
-		return calls, nil
-	}
-	return nil, fmt.Errorf("not parseable as array or dict")
+	return calls, nil
 }
 
-func parsePerObjectFallback(body string) []ToolCall {
-	chunks := splitTopLevelObjects(body)
-	if len(chunks) == 0 {
-		return nil
-	}
-	var out []ToolCall
-	for _, c := range chunks {
-		var obj map[string]any
-		if json.Unmarshal([]byte(c), &obj) != nil {
-			if fixed := tolerantFix(c); fixed != c {
-				if json.Unmarshal([]byte(fixed), &obj) != nil {
+// Repairs preserve string values; never invent missing arguments or braces.
+func repairCallJSON(s string) string {
+	var out strings.Builder
+	inString, escape := false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			if escape {
+				out.WriteByte(c)
+				escape = false
+				continue
+			}
+			if c == '\\' {
+				escape = true
+				out.WriteByte(c)
+				continue
+			}
+			if c == '"' {
+				inString = false
+			}
+			if c < 0x20 {
+				fmt.Fprintf(&out, `\u%04x`, c)
+				continue
+			}
+		} else {
+			if c == '"' {
+				inString = true
+			}
+			if c == ',' {
+				j := i + 1
+				for j < len(s) && strings.ContainsRune(" \r\n\t", rune(s[j])) {
+					j++
+				}
+				if j < len(s) && (s[j] == ']' || s[j] == '}') {
 					continue
 				}
-			} else {
-				continue
 			}
 		}
-		if _, ok := obj["name"]; !ok {
-			continue
-		}
-		got := callsFromArr([]map[string]any{obj})
-		out = append(out, got...)
+		out.WriteByte(c)
 	}
-	return out
+	return out.String()
 }
-
-func splitTopLevelObjects(s string) []string {
-	var out []string
-	depth := 0
-	inStr := false
-	esc := false
-	start := -1
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if esc {
-			esc = false
-			continue
-		}
-		if ch == '\\' && inStr {
-			esc = true
-			continue
-		}
-		if ch == '"' {
-			inStr = !inStr
-			continue
-		}
-		if inStr {
-			continue
-		}
-		switch ch {
-		case '{':
-			if depth == 0 {
-				start = i
+func resolveBodies(value any, bodies map[string]string) error {
+	replace := func(v any) (any, error) {
+		if s, ok := v.(string); ok && strings.HasPrefix(s, "@@BODY:") {
+			body, found := bodies[strings.TrimPrefix(s, "@@BODY:")]
+			if !found {
+				return nil, fmt.Errorf("missing body fence for %q", s)
 			}
-			depth++
-		case '}':
-			depth--
-			if depth == 0 && start >= 0 {
-				out = append(out, s[start:i+1])
-				start = -1
-			}
-			if depth < 0 {
-				depth = 0
-			}
+			return body, nil
 		}
+		return v, resolveBodies(v, bodies)
 	}
-	return out
-}
-
-// callsFromArr coerces a generic array of objects into typed ToolCalls.
-// Accepts alternative field names ("tool"/"function" for name,
-// "arguments"/"input"/"parameters" for args) some models drift toward.
-func callsFromArr(arr []map[string]any) []ToolCall {
-	out := make([]ToolCall, 0, len(arr))
-	for _, obj := range arr {
-		tc := ToolCall{}
-		if v, ok := obj["id"].(string); ok {
-			tc.ID = v
-		}
-		for _, k := range []string{"name", "tool", "function"} {
-			if v, ok := obj[k].(string); ok && v != "" {
-				tc.Name = v
-				break
-			}
-		}
-		for _, k := range []string{"args", "arguments", "input", "parameters"} {
-			if v, ok := obj[k].(map[string]any); ok {
-				tc.Args = v
-				break
-			}
-			if v, ok := obj[k].(string); ok && strings.TrimSpace(v) != "" {
-				var parsed map[string]any
-				if json.Unmarshal([]byte(v), &parsed) == nil {
-					tc.Args = parsed
-					break
-				}
-			}
-		}
-		if tc.Args == nil {
-			tc.Args = map[string]any{}
-		}
-		if tc.Name == "" {
-			continue
-		}
-		out = append(out, tc)
-	}
-	return out
-}
-
-// tolerantFix strips trailing commas and tries to find the longest
-// fully-balanced prefix so we can recover from truncated JSON.
-func tolerantFix(s string) string {
-	s = reTrailingComma.ReplaceAllString(s, "$1")
-
-	depth := 0
-	inStr := false
-	esc := false
-	lastGoodEnd := -1
-	for i, r := range s {
-		if esc {
-			esc = false
-			continue
-		}
-		if r == '\\' {
-			esc = true
-			continue
-		}
-		if r == '"' {
-			inStr = !inStr
-			continue
-		}
-		if inStr {
-			continue
-		}
-		switch r {
-		case '[', '{':
-			depth++
-		case ']', '}':
-			depth--
-			if depth == 0 {
-				lastGoodEnd = i + 1
-			}
-		}
-	}
-	if lastGoodEnd > 0 && lastGoodEnd < len(s) {
-		return s[:lastGoodEnd]
-	}
-	if !inStr {
-		var closers strings.Builder
-		for depth > 0 {
-			closers.WriteByte(']')
-			depth--
-		}
-		return s + closers.String()
-	}
-	return s
-}
-
-// inlineBodies walks args recursively and substitutes "@@BODY:<id>" strings
-// with the matching body contents verbatim. Substitution is anchored — the
-// entire string value must equal "@@BODY:<id>" for the swap to fire.
-func inlineBodies(v any, bodies map[string]string) any {
-	switch t := v.(type) {
+	switch v := value.(type) {
 	case map[string]any:
-		for k, vv := range t {
-			t[k] = inlineBodies(vv, bodies)
-		}
-		return t
-	case []any:
-		for i, vv := range t {
-			t[i] = inlineBodies(vv, bodies)
-		}
-		return t
-	case string:
-		if m := rePlaceholder.FindStringSubmatch(t); len(m) == 2 {
-			if body, ok := bodies[m[1]]; ok {
-				return body
+		for k, item := range v {
+			replacement, err := replace(item)
+			if err != nil {
+				return err
 			}
+			v[k] = replacement
 		}
-		return t
+	case []any:
+		for i, item := range v {
+			replacement, err := replace(item)
+			if err != nil {
+				return err
+			}
+			v[i] = replacement
+		}
 	}
-	return v
+	return nil
 }
 
 // BuildToolResult creates one result entry from a tool execution.

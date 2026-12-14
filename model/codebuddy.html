@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>ApexClaw · CODEBUDDY</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0f172a;
+        --card: #1b2336;
+        --text: #f8fafc;
+        --muted: #b5c1d2;
+        --border: #475569;
+        --accent: #4ade80;
+        --ink: #0f172a;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font:
+          16px/1.6 system-ui,
+          sans-serif;
+        padding: 64px 24px;
+      }
+      main {
+        max-width: 640px;
+        margin: auto;
+      }
+      .brand {
+        color: var(--muted);
+        letter-spacing: 0.12em;
+        font-size: 0.8rem;
+        font-weight: 700;
+      }
+      h1 {
+        font-size: clamp(2rem, 6vw, 3rem);
+        line-height: 1.15;
+        margin: 16px 0;
+      }
+      p {
+        color: var(--muted);
+      }
+      section {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 28px;
+        margin-top: 32px;
+      }
+      h2 {
+        font-size: 1.15rem;
+        margin-top: 0;
+      }
+      button,
+      a.action {
+        font: inherit;
+        font-weight: 650;
+        border-radius: 8px;
+        min-height: 48px;
+        padding: 12px 20px;
+        border: 1px solid var(--border);
+        cursor: pointer;
+        display: inline-block;
+      }
+      button {
+        color: var(--ink);
+        background: var(--accent);
+      }
+      button:hover {
+        filter: brightness(1.08);
+      }
+      button:active {
+        filter: brightness(0.9);
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: wait;
+      }
+      :focus-visible {
+        outline: 3px solid var(--accent);
+        outline-offset: 4px;
+      }
+      a {
+        color: var(--accent);
+        overflow-wrap: anywhere;
+      }
+      #status {
+        min-height: 52px;
+        white-space: pre-wrap;
+        color: var(--text);
+      }
+      .meta {
+        font-size: 0.9rem;
+      }
+      code {
+        overflow-wrap: anywhere;
+      }
+      .actions {
+        display: flex;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      [hidden] {
+        display: none !important;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="brand">APEXCLAW / PROVIDERS</div>
+      <h1>Connect CODEBUDDY</h1>
+<p>Sign in with your global CodeBuddy account through WorkBuddy.</p>
+      <section aria-labelledby="account-title">
+        <h2 id="account-title">Your account</h2>
+        <p id="account">Checking connection…</p>
+        <div class="actions">
+          <button id="signin">Sign in with CodeBuddy</button
+          ><button id="models" hidden>Check model availability</button>
+        </div>
+        <p id="status" role="status" aria-live="polite"></p>
+        <a id="login-link" target="_blank" rel="noopener noreferrer" hidden
+          >Open the CodeBuddy sign-in page</a
+        >
+      </section>
+      <p class="meta">
+        Model: <strong>DeepSeek Flash 4.1</strong><br /><code
+          >deepseek-v4.1-flash</code
+        >
+      </p>
+    </main>
+    <script>
+      const signin = document.querySelector("#signin"),
+        models = document.querySelector("#models"),
+        status = document.querySelector("#status"),
+        account = document.querySelector("#account"),
+        link = document.querySelector("#login-link");
+      let pollTimer, loginState, accessToken;
+      async function api(path, method = "GET") {
+        const options = {
+          method,
+          headers: accessToken
+            ? { Authorization: "Bearer " + accessToken }
+            : {},
+        };
+        let response = await fetch("/api/codebuddy" + path, options);
+        if (response.status === 401) {
+          const auth = await fetch("/api/auth/refresh", { method: "POST" });
+          if (!auth.ok)
+            throw Error(
+              "Sign in to ApexClaw in the main tab, then reload this page.",
+            );
+          accessToken = (await auth.json()).accessToken;
+          options.headers.Authorization = "Bearer " + accessToken;
+          response = await fetch("/api/codebuddy" + path, options);
+        }
+        let data;
+        try {
+          data = await response.json();
+        } catch {
+          throw Error("Could not read the response. Reload and try again.");
+        }
+        if (!response.ok)
+          throw Error(
+            typeof data.detail === "string"
+              ? data.detail
+              : "Request failed. Please try again.",
+          );
+        return data;
+      }
+      async function refresh() {
+        try {
+          const data = await api("/status");
+          account.textContent = data.connected
+            ? (data.name || "CodeBuddy account") + " · Connected"
+            : "Ready to connect your account.";
+          models.hidden = !data.connected;
+        } catch (error) {
+          status.textContent = error.message;
+        }
+      }
+      async function checkModels() {
+        models.disabled = true;
+        status.textContent = "Checking your available models…";
+        try {
+          const data = await api("/models", "POST");
+          status.textContent = data.available
+            ? "Connected. DeepSeek Flash 4.1 is available."
+            : "Connected, but DeepSeek Flash 4.1 is not listed for this account.";
+        } catch (error) {
+          status.textContent = error.message;
+        } finally {
+          models.disabled = false;
+        }
+      }
+      function finish() {
+        clearTimeout(pollTimer);
+        signin.disabled = false;
+        signin.removeAttribute("aria-busy");
+      }
+      async function poll() {
+        try {
+          const data = await api(
+            "/login/poll?state=" + encodeURIComponent(loginState),
+          );
+          if (data.done) {
+            finish();
+            link.hidden = true;
+            status.textContent = "Account connected.";
+            await refresh();
+            await checkModels();
+            return;
+          }
+          status.textContent =
+            "Waiting for you to finish sign-in in the CodeBuddy tab…";
+          pollTimer = setTimeout(poll, 3000);
+        } catch (error) {
+          finish();
+          status.textContent = error.message;
+        }
+      }
+      signin.onclick = async () => {
+        finish();
+        signin.disabled = true;
+        signin.setAttribute("aria-busy", "true");
+        link.hidden = true;
+        status.textContent = "Opening CodeBuddy sign-in…";
+        const popup = window.open("about:blank", "apexclaw-codebuddy-login");
+        try {
+          const data = await api("/login/start", "POST");
+          loginState = data.state;
+          link.href = data.url;
+          link.hidden = false;
+          if (popup) {
+            popup.opener = null;
+            popup.location = data.url;
+          }
+          status.textContent =
+            "Complete sign-in in the CodeBuddy tab, then return here.";
+          pollTimer = setTimeout(poll, 3000);
+        } catch (error) {
+          if (popup) popup.close();
+          finish();
+          status.textContent = error.message;
+        }
+      };
+      models.onclick = checkModels;
+      refresh();
+    </script>
+  </body>
+</html>

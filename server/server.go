@@ -67,6 +67,8 @@ func Start(addr string) error {
 	http.HandleFunc("/api/settings", authMiddleware(handleSettings))
 	http.HandleFunc("/api/events", authMiddleware(handleEvents))
 	http.HandleFunc("/api/config/reload", authMiddleware(handleConfigReload))
+	http.HandleFunc("/codebuddy", model.CodeBuddyHandler)
+	http.HandleFunc("/api/codebuddy/", authMiddleware(model.CodeBuddyHandler))
 
 	core.BroadcastReloadFn = func() {
 		msg, _ := json.Marshal(map[string]any{
@@ -339,7 +341,7 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	session := core.GetOrCreateAgentSession(req.UserID)
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
 	_, err := session.RunStream(ctx, req.UserID, req.Message, func(chunk string) {
@@ -358,24 +360,7 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		if after, ok0 := strings.CutPrefix(chunk, "__TOOL_CALL:"); ok0 {
-			toolName := after
-			toolName = strings.TrimSuffix(toolName, "__\n")
-			data, _ := json.Marshal(map[string]string{"type": "tool_call", "name": toolName})
-			fmt.Fprintf(w, "data: %s\n\n", string(data))
-			flusher.Flush()
-			return
-		}
-		if after, ok0 := strings.CutPrefix(chunk, "__TOOL_RESULT:"); ok0 {
-			toolName := after
-			toolName = strings.TrimSuffix(toolName, "__\n")
-			data, _ := json.Marshal(map[string]string{"type": "tool_result", "name": toolName})
-			fmt.Fprintf(w, "data: %s\n\n", string(data))
-			flusher.Flush()
-			return
-		}
-
-		data, _ := json.Marshal(map[string]string{"type": "chunk", "chunk": chunk})
+		data, _ := json.Marshal(agentStreamEvent(chunk))
 		fmt.Fprintf(w, "data: %s\n\n", string(data))
 		flusher.Flush()
 	})
@@ -407,17 +392,17 @@ var settingsWritableKeys = map[string]bool{
 // settingsReadableKeys controls which keys the GET side will return so we
 // don't leak secrets to the UI that happens to have access.
 var settingsReadableSecretKeys = map[string]bool{
-	"WEB_JWT_SECRET":         true,
-	"TELEGRAM_API_ID":        true,
-	"TELEGRAM_API_HASH":      true,
-	"TELEGRAM_BOT_TOKEN":     true,
-	"NVIDIA_API_KEY":         true,
-	"OPENROUTER_API_KEY":     true,
-	"GROQ_API_KEY":           true,
-	"MATON_API_KEY":          true,
-	"TAVILY_API_KEY":         true,
-	"GITHUB_TOKEN":           true,
-	"GOOGLE_STT_API_KEY":     true,
+	"WEB_JWT_SECRET":     true,
+	"TELEGRAM_API_ID":    true,
+	"TELEGRAM_API_HASH":  true,
+	"TELEGRAM_BOT_TOKEN": true,
+	"NVIDIA_API_KEY":     true,
+	"OPENROUTER_API_KEY": true,
+	"GROQ_API_KEY":       true,
+	"MATON_API_KEY":      true,
+	"TAVILY_API_KEY":     true,
+	"GITHUB_TOKEN":       true,
+	"GOOGLE_STT_API_KEY": true,
 }
 
 func handleSettings(w http.ResponseWriter, r *http.Request) {

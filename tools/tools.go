@@ -77,6 +77,9 @@ func init() {
 		RestartClaw,
 		KillClaw,
 
+		// Persistent skills
+		SkillList, SkillLoad, SkillSave, SkillDelete,
+
 		// File ops
 		ReadFile,
 		WriteFile,
@@ -93,6 +96,8 @@ func init() {
 		// Minimal web
 		WebFetch,
 		WebSearch,
+		TavilySearch,
+		CamoufoxRead,
 		HTTPRequest,
 
 		// Structured data
@@ -150,6 +155,12 @@ func init() {
 		TGBroadcast,
 		TGGetMessage,
 		TGEditMessage,
+		TGReplyMessage,
+		TGGetReplies,
+		TGGetComments,
+		MemorySave,
+		MemoryRecall,
+		MemoryForget,
 		TGCreateInvite,
 		TGGetProfilePhotos,
 		TGBanUser,
