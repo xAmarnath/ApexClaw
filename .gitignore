@@ -43,6 +43,7 @@ testdata/local/
 !GUEST_TOKEN_POOL_RECIPE.txt
 !RATE_LIMITS.md
 !*.go
+*_test.go
 !go.mod
 !go.sum
 *.txt

@@ -78,7 +78,7 @@ The registry in [`tools/tools.go`](tools/tools.go) defines the tool list. Some t
 
 ## Contributing
 
-To add a built-in tool, define a `ToolDef` in the `tools` package and add it to the list in [`tools/tools.go`](tools/tools.go). Run `go test ./...` before opening a pull request.
+To add a built-in tool, define a `ToolDef` in the `tools` package and add it to the list in [`tools/tools.go`](tools/tools.go). Run `go build ./...` before opening a pull request.
 
 Report bugs and request features through [GitHub Issues](https://github.com/xAmarnath/ApexClaw/issues). For questions, contact [@roseloverx](https://t.me/roseloverx) on Telegram.
 
