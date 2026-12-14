@@ -35,6 +35,7 @@ type TelegramBot struct {
 	botID        int64
 	ingress      *telegramIngress
 	pendingFiles telegramPendingFiles
+	activeTasks  sync.Map
 }
 
 var (
@@ -232,6 +233,9 @@ func buildMessageContext(m *telegram.NewMessage, userID string, extras map[strin
 		}
 	}
 
+	if topic, ok := m.TopicID(); ok {
+		ctx["topic_id"] = topic
+	}
 	maps.Copy(ctx, extras)
 	return ctx
 }
@@ -307,6 +311,7 @@ func (b *TelegramBot) Start() error {
 	b.client.OnCommand("status", b.dedupeTelegramCommand(b.handleStatus))
 	b.client.OnCommand("parallel", b.handleParallel)
 	b.client.OnCommand("queue", b.dedupeTelegramCommand(b.handleQueue))
+	b.client.OnCommand("cancel", b.dedupeTelegramCommand(b.handleCancel))
 	b.client.OnCommand("clearqueue", b.dedupeTelegramCommand(b.handleClearQueue))
 	b.client.OnCommand("skills", b.dedupeTelegramCommand(b.handleSkills))
 	b.client.OnCommand("tasks", b.dedupeTelegramCommand(b.handleTasks))
@@ -439,6 +444,11 @@ func (b *TelegramBot) Start() error {
 			return nil
 		}
 
+		if token, ok := strings.CutPrefix(c.DataString(), "task:cancel:"); ok {
+			b.cancelTelegramTask(c, userID, token)
+			return nil
+		}
+
 		if strings.EqualFold(c.DataString(), "[PROCESSING]") {
 			c.Answer("Please wait for the previous request to complete.", &telegram.CallbackOptions{Alert: true})
 			return nil
@@ -470,10 +480,11 @@ func (b *TelegramBot) Start() error {
 			c.Edit("Continuing...", &telegram.SendOptions{ParseMode: telegram.HTML})
 			c.Answer("Resuming...")
 			session := GetOrCreateAgentSession(telegramSessionKey(userID, c.ChatID))
-			onChunk, _, done := b.newStreamHandler(c.ChatID, int64(c.MessageID), userID)
+			requestID := fmt.Sprintf("%s:continue:%d", userID, c.QueryID)
+			onChunk, _, done := b.newStreamHandler(c.ChatID, int64(c.MessageID), requestID, session)
 			cbCtx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			result, err := session.RunStream(cbCtx, userID, "Please continue from where you left off and complete the task.", onChunk)
+			result, err := session.runTelegramTurn(cbCtx, requestID, "Please continue from where you left off and complete the task.", nil, onChunk, func(string) bool { return false })
 			finishTelegramTurn(onChunk, done, result, err)
 			return nil
 		}
@@ -501,7 +512,7 @@ func (b *TelegramBot) Start() error {
 		}
 
 		session := GetOrCreateAgentSession(telegramSessionKey(userID, c.ChatID))
-		onChunk, _, done := b.newStreamHandler(c.ChatID, int64(c.MessageID), requestID)
+		onChunk, _, done := b.newStreamHandler(c.ChatID, int64(c.MessageID), requestID, session)
 		cbCtx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		result, err := session.runTelegramInput(cbCtx, requestID, cbMsg, nil, onChunk)
@@ -634,13 +645,12 @@ func (b *TelegramBot) handleTextRequest(m *telegram.NewMessage, text string, par
 
 	log.Printf("[TG] msg from %s (chat %d, msg %d)", userID, m.ChatID(), m.ID)
 	requestID := fmt.Sprintf("%s:%d:%d", userID, m.ChatID(), m.ID)
-	msgCtxData := buildMsgContext(m, userID, nil)
+	msgCtxData := b.taskInputContext(m, userID, nil)
 
 	timeoutCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	b.sendTyping(m)
-	session := GetOrCreateAgentSession(telegramSessionKey(userID, m.ChatID()))
+	session := GetOrCreateAgentSession(telegramMessageSessionKey(userID, m))
 	if parallel {
 		session = NewAgentSession(GlobalRegistry, Cfg.DefaultModel, "telegram")
 	}
@@ -704,7 +714,7 @@ func (b *TelegramBot) handleTextRequest(m *telegram.NewMessage, text string, par
 		text = ctxPrefix + "\n" + text
 	}
 
-	onChunk, _, done := b.newStreamHandler(m.ChannelID(), int64(m.ID), requestID)
+	onChunk, _, done := b.newStreamHandler(m.ChannelID(), int64(m.ID), requestID, session)
 	result, err := session.runTelegramInput(timeoutCtx, requestID, text, attachments, onChunk)
 
 	finishTelegramTurn(onChunk, done, result, err)
@@ -751,7 +761,7 @@ func (b *TelegramBot) handleVoice(m *telegram.NewMessage) error {
 	}
 
 	log.Printf("[TG] transcribed: %q", transcribed)
-	voiceMsgCtx := buildMsgContext(m, userID, map[string]any{"explicit_followup": hasTelegramFollowupPrefix(transcribed)})
+	voiceMsgCtx := b.taskInputContext(m, userID, map[string]any{"explicit_followup": hasTelegramFollowupPrefix(transcribed)})
 	requestID := fmt.Sprintf("%s:%d:%d", userID, m.ChatID(), m.ID)
 	setTelegramContext(requestID, voiceMsgCtx)
 	defer deleteTelegramContext(requestID)
@@ -763,8 +773,8 @@ func (b *TelegramBot) handleVoice(m *telegram.NewMessage) error {
 	timeoutCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	session := GetOrCreateAgentSession(telegramSessionKey(userID, m.ChatID()))
-	onChunk, _, done := b.newStreamHandler(m.ChannelID(), int64(m.ID), requestID)
+	session := GetOrCreateAgentSession(telegramMessageSessionKey(userID, m))
+	onChunk, _, done := b.newStreamHandler(m.ChannelID(), int64(m.ID), requestID, session)
 	result, err := session.runTelegramInput(timeoutCtx, requestID, transcribed, nil, onChunk)
 	finishTelegramTurn(onChunk, done, result, err)
 	return nil
@@ -806,7 +816,7 @@ func (b *TelegramBot) handleFile(m *telegram.NewMessage) error {
 		caption = fmt.Sprintf("Process this file: %s", fileName)
 	}
 
-	fileMsgCtx := buildMsgContext(m, userID, map[string]any{
+	fileMsgCtx := b.taskInputContext(m, userID, map[string]any{
 		"file_name":         fileName,
 		"file_path":         filePath,
 		"explicit_followup": hasTelegramFollowupPrefix(caption),
@@ -822,7 +832,7 @@ func (b *TelegramBot) handleFile(m *telegram.NewMessage) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	session := GetOrCreateAgentSession(telegramSessionKey(userID, m.ChatID()))
+	session := GetOrCreateAgentSession(telegramMessageSessionKey(userID, m))
 
 	var attachments []model.ZAIFile
 	if isImageFile(filePath) {
@@ -837,7 +847,7 @@ func (b *TelegramBot) handleFile(m *telegram.NewMessage) error {
 		}
 	}
 
-	onChunk, _, done := b.newStreamHandler(m.ChannelID(), int64(m.ID), requestID)
+	onChunk, _, done := b.newStreamHandler(m.ChannelID(), int64(m.ID), requestID, session)
 	result, err := session.runTelegramInput(ctx, requestID, caption, attachments, onChunk)
 	finishTelegramTurn(onChunk, done, result, err)
 	return nil
@@ -953,32 +963,43 @@ func isTGSendTool(label string) bool {
 
 // The status message becomes the first part of the final reply. If a tool
 // already delivered the answer, remove the status instead.
-func (b *TelegramBot) newStreamHandler(chatID int64, replyToMsgID int64, senderID string) (func(string), func(), func()) {
+func (b *TelegramBot) newStreamHandler(chatID int64, replyToMsgID int64, senderID string, session *AgentSession) (func(string), func(), func()) {
 	var mu sync.Mutex
 	var final string
 	var sent, closed bool
 	var statusID int32
 	opts := &telegram.SendOptions{ReplyID: int32(replyToMsgID), RandomID: telegramReplyRandomID(senderID, chatID, replyToMsgID)}
 	mayAlreadyHaveReply := getTelegramContext(senderID)["callback_data"] == nil
+	owner, _, _ := strings.Cut(senderID, ":")
+	sum := sha256.Sum256([]byte(senderID))
+	token := fmt.Sprintf("%x", sum[:12])
+	b.activeTasks.Store(token, telegramTaskControl{session: session, requestID: senderID, owner: owner, chatID: chatID})
+	statusOptions := *opts
+	statusOptions.ReplyMarkup = telegram.NewKeyboard().AddRow(telegram.Button.Data("Cancel task", "task:cancel:"+token)).Build()
 	progress := newTelegramProgress(700*time.Millisecond, telegramProgressInterval, func(stage string) error {
 		if statusID != 0 {
-			return editTelegramText(b.client, chatID, statusID, stage, nil)
+			return editTelegramText(b.client, chatID, statusID, stage, &statusOptions)
 		}
 		if mayAlreadyHaveReply {
 			if existing, err := b.existingTelegramReply(chatID, int32(replyToMsgID)); err == nil && existing != 0 {
 				return fmt.Errorf("the request already has a reply")
 			}
 		}
-		msg, err := sendTelegramChunk(b.client, chatID, telegramHTML(stage), opts)
+		msg, err := sendTelegramChunk(b.client, chatID, telegramHTML(stage), &statusOptions)
 		if err == nil && msg != nil {
 			statusID = msg.ID
 		}
 		return err
 	})
 	onChunk := func(chunk string) {
-		if chunk == "__FOLLOWUP__\n" || chunk == telegramDeliveryEvent {
-			progress.finish()
-		} else {
+		switch chunk {
+		case telegramTaskStarted:
+			progress.startTask()
+		case telegramTaskSteered:
+			progress.redirect()
+		case "__FOLLOWUP__\n":
+			b.safeSendText(chatID, replyToMsgID, "Follow-up received. Applying it to the current task.")
+		default:
 			progress.observe(chunk)
 		}
 		mu.Lock()
@@ -989,6 +1010,9 @@ func (b *TelegramBot) newStreamHandler(chatID int64, replyToMsgID int64, senderI
 		switch {
 		case chunk == telegramDeliveryEvent:
 			sent = true
+		case chunk == telegramTaskSteered:
+			sent, final = false, ""
+		case chunk == telegramTaskStarted:
 		case chunk == "__FOLLOWUP__\n", chunk == "__DEQUEUED__\n",
 			strings.HasPrefix(chunk, "__QUEUED:"), strings.HasPrefix(chunk, "__COMMENTARY:"),
 			strings.HasPrefix(chunk, "__TOOL_CALL:"), strings.HasPrefix(chunk, "__TOOL_RESULT:"):
@@ -999,13 +1023,14 @@ func (b *TelegramBot) newStreamHandler(chatID int64, replyToMsgID int64, senderI
 	var once sync.Once
 	done := func() {
 		once.Do(func() {
+			b.activeTasks.Delete(token)
 			progress.finish()
 			mu.Lock()
 			closed = true
 			delivered, text := sent, cleanResultForTelegram(final)
 			mu.Unlock()
 			clearProgressMsg(senderID)
-			if delivered || text == "" {
+			if (delivered && text != telegramCanceledText) || text == "" {
 				if statusID != 0 {
 					_, _ = b.client.DeleteMessages(chatID, []int32{statusID})
 				}
@@ -1017,6 +1042,9 @@ func (b *TelegramBot) newStreamHandler(chatID int64, replyToMsgID int64, senderI
 					return
 				}
 			}
+			if statusID != 0 {
+				opts.ReplyMarkup = &telegram.ReplyInlineMarkup{}
+			}
 			if explanation, ok := strings.CutPrefix(text, "[MAX_ITERATIONS]"); ok {
 				text = strings.TrimSpace(explanation) + "\n\n<i>Reached the step limit. Would you like to continue?</i>"
 				opts.ReplyMarkup = telegramStepLimitButtons()
@@ -1024,6 +1052,9 @@ func (b *TelegramBot) newStreamHandler(chatID int64, replyToMsgID int64, senderI
 			chunks := splitTelegramHTML(telegramHTML(text), 3800)
 			err := deliverTelegramReply(chunks, statusID, opts,
 				func(id int32, chunk string, part *telegram.SendOptions) error {
+					if part != nil && part.ReplyMarkup == nil {
+						part.ReplyMarkup = &telegram.ReplyInlineMarkup{}
+					}
 					return editTelegramChunk(b.client, chatID, id, chunk, part)
 				},
 				func(chunk string, part *telegram.SendOptions) error {
@@ -1048,7 +1079,9 @@ func finishTelegramTurn(onChunk func(string), done func(), result string, err er
 		}
 		return
 	}
-	if !errors.Is(err, context.Canceled) {
+	if errors.Is(err, errTelegramTaskCanceled) {
+		onChunk(telegramCanceledText)
+	} else if !errors.Is(err, context.Canceled) {
 		log.Printf("[TG] agent error: %v", err)
 		onChunk(friendlyErrorMessage(err))
 	}
@@ -1151,7 +1184,7 @@ func (b *TelegramBot) handleReset(m *telegram.NewMessage) error {
 	if !IsSudo(userID) {
 		return nil
 	}
-	s := GetOrCreateAgentSession(telegramSessionKey(userID, m.ChatID()))
+	s := GetOrCreateAgentSession(telegramMessageSessionKey(userID, m))
 	if !s.turnMu.TryLock() {
 		_, err := m.Reply("Use /clearqueue to remove waiting requests; reset when the active task finishes.")
 		return err
@@ -1167,10 +1200,10 @@ func (b *TelegramBot) handleStatus(m *telegram.NewMessage) error {
 	if !IsSudo(userID) {
 		return nil
 	}
-	s := GetOrCreateAgentSession(telegramSessionKey(userID, m.ChatID()))
+	s := GetOrCreateAgentSession(telegramMessageSessionKey(userID, m))
 	_, err := m.Reply(fmt.Sprintf(
-		"History: %d msgs | Model: %s | Tools: %d",
-		s.HistoryLen(), s.model, len(GlobalRegistry.List()),
+		"%s\nHistory: %d messages | Model: %s | Tools: %d",
+		telegramTaskStatus(s), s.HistoryLen(), s.model, len(GlobalRegistry.List()),
 	))
 	return err
 }
@@ -1513,19 +1546,12 @@ func (b *TelegramBot) handleParallel(m *telegram.NewMessage) error {
 }
 
 func (b *TelegramBot) handleQueue(m *telegram.NewMessage) error {
-	user := strconv.FormatInt(m.SenderID(), 10)
-	if !IsSudo(user) {
+	userID := strconv.FormatInt(m.SenderID(), 10)
+	if !IsSudo(userID) {
 		return nil
 	}
-	active, pending := false, 0
-	if s := tryGetAgentSession(telegramSessionKey(user, m.ChatID())); s != nil {
-		active, pending = s.turnMu.State()
-	}
-	status := "Ready"
-	if active {
-		status = "Working"
-	}
-	_, err := m.Reply(fmt.Sprintf("%s. %d waiting requests. New messages get their own reply. To change the active task, reply to its original message or start with Follow-up:. Use /parallel to run an independent task now.", status, pending))
+	status := telegramTaskStatus(tryGetAgentSession(telegramMessageSessionKey(userID, m)))
+	_, err := m.Reply(status + "\nSend a follow-up to steer the task, /cancel to stop it, or /parallel for an independent task.")
 	return err
 }
 
@@ -1535,7 +1561,7 @@ func (b *TelegramBot) handleClearQueue(m *telegram.NewMessage) error {
 		return nil
 	}
 	n := 0
-	if s := tryGetAgentSession(telegramSessionKey(user, m.ChatID())); s != nil {
+	if s := tryGetAgentSession(telegramMessageSessionKey(user, m)); s != nil {
 		n = s.turnMu.Clear()
 	}
 	_, err := m.Reply(fmt.Sprintf("Removed %d waiting requests. The current task continues.", n))

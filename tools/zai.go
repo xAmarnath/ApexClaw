@@ -24,12 +24,12 @@ var ZAIImageGenerate = &ToolDef{
 		{Name: "style", Type: ArgString, Description: "Style hint (e.g. 'photorealistic', 'anime', 'oil painting'). Optional.", Required: false},
 		{Name: "target", Type: ArgString, Description: "Chat to send image to. Omit for current chat.", Required: false},
 	},
-	ExecuteWithContext: func(args map[string]any, userID string) string {
+	ExecuteCancellable: func(parent context.Context, args map[string]any, userID string) string {
 		prompt := String(args, "prompt")
 		if prompt == "" {
 			return "Error: prompt is required"
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 		defer cancel()
 		res, err := model.ZAIImageGenerate(ctx, prompt, model.ZAIImageOpts{
 			AspectRatio: String(args, "aspect_ratio"),
@@ -45,6 +45,9 @@ var ZAIImageGenerate = &ToolDef{
 		target := resolveContextPeer(String(args, "target"), userID)
 		if target != "" && SendTGPhotoURLFn != nil {
 			for i, url := range res.ImageURLs {
+				if ctx.Err() != nil {
+					return "Error: image delivery interrupted."
+				}
 				caption := ""
 				if i == 0 {
 					caption = prompt
@@ -68,13 +71,13 @@ var ZAIImageEdit = &ToolDef{
 		{Name: "aspect_ratio", Type: ArgString, Description: "Output aspect ratio (default 1:1)", Required: false},
 		{Name: "target", Type: ArgString, Description: "Chat to send to. Omit for current chat.", Required: false},
 	},
-	ExecuteWithContext: func(args map[string]any, userID string) string {
+	ExecuteCancellable: func(parent context.Context, args map[string]any, userID string) string {
 		image := String(args, "image")
 		prompt := String(args, "prompt")
 		if image == "" || prompt == "" {
 			return "Error: image and prompt are required"
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 		defer cancel()
 
 		localPath := image
@@ -102,6 +105,9 @@ var ZAIImageEdit = &ToolDef{
 		}
 		target := resolveContextPeer(String(args, "target"), userID)
 		if target != "" && SendTGPhotoURLFn != nil {
+			if ctx.Err() != nil {
+				return "Error: image delivery interrupted."
+			}
 			SendTGPhotoURLFn(target, url, prompt)
 			return fmt.Sprintf("Sent edited image: %s", prompt)
 		}
@@ -117,12 +123,12 @@ var ZAIResearch = &ToolDef{
 	Args: []ToolArg{
 		{Name: "query", Type: ArgString, Description: "Research question or topic. Be specific about scope and what aspects to cover.", Required: true},
 	},
-	Execute: func(args map[string]any) string {
+	ExecuteCancellable: func(parent context.Context, args map[string]any, _ string) string {
 		query := String(args, "query")
 		if query == "" {
 			return "Error: query is required"
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 		defer cancel()
 		res, err := model.ZAIChatText(ctx, query, model.ZAIOpts{
 			ChatMode:   "engine_research",
@@ -143,12 +149,12 @@ var ZAIAgent = &ToolDef{
 	Args: []ToolArg{
 		{Name: "task", Type: ArgString, Description: "Task description. Be specific about the deliverable wanted (a plan, a report, an analysis, etc).", Required: true},
 	},
-	Execute: func(args map[string]any) string {
+	ExecuteCancellable: func(parent context.Context, args map[string]any, _ string) string {
 		task := String(args, "task")
 		if task == "" {
 			return "Error: task is required"
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 		defer cancel()
 		res, err := model.ZAIChatText(ctx, task, model.ZAIOpts{
 			ChatMode:   "engine_agent",

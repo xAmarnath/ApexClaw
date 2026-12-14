@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	osexec "os/exec"
 	"runtime"
 	"strings"
 	"time"
@@ -32,7 +31,7 @@ var Exec = &ToolDef{
 		{Name: "cmd", Type: ArgString, Description: "Shell command to execute", Required: true},
 		{Name: "timeout", Type: ArgInt, Description: "Timeout in seconds (default: auto-detect, min 30, max 600)", Required: false},
 	},
-	Execute: func(args map[string]any) string {
+	ExecuteCancellable: func(parent context.Context, args map[string]any, _ string) string {
 		cmd := String(args, "cmd")
 		if cmd == "" {
 			return "Error: cmd is required"
@@ -53,26 +52,8 @@ var Exec = &ToolDef{
 			timeoutSec = 600
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSec)*time.Second)
-		defer cancel()
-
-		envVars := os.Environ()
-		envVars = append(envVars, "CI=true", "NPM_CONFIG_PROGRESS=false", "DEBIAN_FRONTEND=noninteractive")
-
-		var out []byte
-		var err error
-		if runtime.GOOS == "windows" {
-			c := osexec.CommandContext(ctx, "cmd", "/c", cmd)
-			c.Env = envVars
-			out, err = c.CombinedOutput()
-		} else {
-			c := osexec.CommandContext(ctx, "sh", "-c", cmd)
-			c.Env = envVars
-			out, err = c.CombinedOutput()
-		}
-
-		result := strings.TrimSpace(string(out))
-		if ctx.Err() == context.DeadlineExceeded {
+		result, err, timedOut := runShellCmd(parent, cmd, timeoutSec)
+		if timedOut {
 			return fmt.Sprintf("Error: timeout after %ds. partial output:\n%s", timeoutSec, result)
 		}
 		if err != nil {
@@ -88,23 +69,25 @@ var Exec = &ToolDef{
 	},
 }
 
-func runShellCmd(cmd string, timeoutSec int) (string, error, bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSec)*time.Second)
+func runShellCmd(parent context.Context, cmd string, timeoutSec int) (string, error, bool) {
+	ctx, cancel := context.WithTimeout(parent, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 
 	envVars := os.Environ()
 	envVars = append(envVars, "CI=true", "NPM_CONFIG_PROGRESS=false", "DEBIAN_FRONTEND=noninteractive")
 
-	var c *osexec.Cmd
+	shell, option := "sh", "-c"
 	if runtime.GOOS == "windows" {
-		c = osexec.CommandContext(ctx, "cmd", "/c", cmd)
-	} else {
-		c = osexec.CommandContext(ctx, "sh", "-c", cmd)
+		shell, option = "cmd", "/c"
 	}
+	c := toolCommand(ctx, shell, option, cmd)
 	c.Env = envVars
 
 	out, err := c.CombinedOutput()
 	result := strings.TrimSpace(string(out))
+	if parent.Err() != nil {
+		return result, parent.Err(), false
+	}
 	if ctx.Err() == context.DeadlineExceeded {
 		return result, fmt.Errorf("timeout after %ds", timeoutSec), true
 	}
@@ -123,7 +106,7 @@ var ExecChain = &ToolDef{
 		{Name: "timeout", Type: ArgInt, Description: "Timeout per command in seconds (default: 60, max: 600)", Required: false},
 		{Name: "stop_on_error", Type: ArgBool, Description: "Stop on first error (default: true)", Required: false},
 	},
-	Execute: func(args map[string]any) string {
+	ExecuteCancellable: func(parent context.Context, args map[string]any, _ string) string {
 		commands := List(args, "commands")
 		if len(commands) == 0 {
 			return "Error: commands is required and must be a non-empty list"
@@ -153,8 +136,11 @@ var ExecChain = &ToolDef{
 			}
 
 			start := time.Now()
-			result, cmdErr, timedOut := runShellCmd(cmd, cmdTimeout)
+			result, cmdErr, timedOut := runShellCmd(parent, cmd, cmdTimeout)
 			elapsed := time.Since(start)
+			if parent.Err() != nil {
+				return "Error: command chain interrupted. Earlier steps may have already completed.\n" + strings.Join(results, "\n\n")
+			}
 
 			if timedOut {
 				results = append(results, fmt.Sprintf("[%d/%d] TIMEOUT after %ds\n$ %s\n%s", i+1, total, cmdTimeout, cmd, result))
@@ -203,7 +189,7 @@ var RunPython = &ToolDef{
 	Args: []ToolArg{
 		{Name: "code", Type: ArgString, Description: "Python code to execute", Required: true},
 	},
-	Execute: func(args map[string]any) string {
+	ExecuteCancellable: func(parent context.Context, args map[string]any, _ string) string {
 		code := String(args, "code")
 		if code == "" {
 			return "Error: code is required"
@@ -218,11 +204,11 @@ var RunPython = &ToolDef{
 		}
 		f.Close()
 
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 		defer cancel()
 
 		var out bytes.Buffer
-		c := osexec.CommandContext(ctx, "python3", f.Name())
+		c := toolCommand(ctx, "python3", f.Name())
 		c.Stdout = &out
 		c.Stderr = &out
 		err = c.Run()

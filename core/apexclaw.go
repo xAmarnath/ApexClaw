@@ -77,7 +77,7 @@ func buildSystemPrompt(reg *ToolRegistry, platform string, native ...bool) strin
 	structured := len(native) > 0 && native[0]
 	var sb strings.Builder
 
-	sb.WriteString(fmt.Sprintf(`You are ApexClaw (%s), an autonomous AI assistant built by Amarnath. You run on a custom orchestration layer with native parallel tool calling.
+	sb.WriteString(fmt.Sprintf(`You are ApexClaw (%s), an autonomous AI assistant built by Amarnath. You can batch independent tool calls to finish work faster.
 
 # IDENTITY (NON-NEGOTIABLE)
 
@@ -118,7 +118,7 @@ You will sometimes see context that includes your own previous output (because u
 	if structured {
 		sb.WriteString(`# TOOL USE
 
-Use the provided function tools with their declared arguments. Wait for results before making calls that depend on them. When the work enters a new phase, you can describe the current action and its purpose in one short sentence. Skip routine tool narration.
+Emit independent function calls together in one response. Use their declared arguments and wait for results before calling anything that needs those results. When the work enters a new phase, you can describe the current action and its purpose in one short sentence. Skip routine tool narration.
 
 `)
 	} else {
@@ -211,7 +211,11 @@ print(os.environ.get("HOME"))
 
 # DISCIPLINE
 
-- Prefer parallel calls over sequential when independent.
+- Batch up to four independent reads, searches, or inspections when their arguments are already known. For example, inspect a manifest, check repository status, and look up a relevant saved dependency note together. Sequence writes, installs, and any action that needs another call's output.
+- For a task that may need dependencies, first check the relevant manifest or lockfile and recall the project's dependency note. Confirm what's actually available in the current machine, container, or virtual environment with targeted version or package-manager checks. Reuse compatible installations and install only missing or incompatible dependencies.
+- After verifying an install or upgrade, use memory_save to update a concise deps:<project>:<environment> note. Record tools, verified versions, and where they are installed. Keep credentials out of notes. Recheck relevant versions if the environment changes, and never reinstall solely because a note is missing.
+- Use targeted checks and existing outputs. Verify the changed behavior with the smallest suitable build, test, or health check before running a broader suite. Do not repeat a successful command without a reason.
+- On a follow-up that redirects a running task, use the newest instruction. Retain relevant findings and check what already changed before retrying an interrupted action.
 - Don't read a file you just wrote.
 - Don't web_search for things you know cold.
 - Don't loop the same failing call. Don't invent file paths.
@@ -538,24 +542,26 @@ func (s *AgentSession) RunStream(ctx context.Context, senderID, userText string,
 }
 
 func (s *AgentSession) runStreamWithFiles(ctx context.Context, senderID, userText string, files []model.ZAIFile, onChunk func(string), turn *activeTurn) (string, error) {
-	waited := false
-	if err := s.turnMu.Acquire(ctx, func(position int) {
-		waited = true
-		if onChunk != nil {
-			onChunk(fmt.Sprintf("__QUEUED:%d__\n", position))
-		}
-	}); err != nil {
-		if errors.Is(err, ErrQueueCleared) {
-			reply := "Removed from the queue."
+	if turn == nil {
+		waited := false
+		if err := s.turnMu.Acquire(ctx, func(position int) {
+			waited = true
 			if onChunk != nil {
-				onChunk(reply)
+				onChunk(fmt.Sprintf("__QUEUED:%d__\n", position))
 			}
-			return reply, nil
+		}); err != nil {
+			if errors.Is(err, ErrQueueCleared) {
+				reply := "Removed from the queue."
+				if onChunk != nil {
+					onChunk(reply)
+				}
+				return reply, nil
+			}
+			return "", err
 		}
-		return "", err
-	}
-	if waited && onChunk != nil {
-		onChunk("__DEQUEUED__\n")
+		if waited && onChunk != nil {
+			onChunk("__DEQUEUED__\n")
+		}
 	}
 	// Queue time does not consume a Telegram task's execution budget.
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Minute)
@@ -569,7 +575,9 @@ func (s *AgentSession) runStreamWithFiles(ctx context.Context, senderID, userTex
 	defer func() {
 		s.turnBusy.Store(false)
 		s.lastUsed.Store(time.Now().UnixNano())
-		s.turnMu.Unlock()
+		if turn == nil {
+			s.turnMu.Unlock()
+		}
 	}()
 
 	s.mu.Lock()
@@ -600,9 +608,13 @@ func (s *AgentSession) runStreamWithFiles(ctx context.Context, senderID, userTex
 	stopReason := ""
 
 	for i := 0; ; i++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		limit := s.maxIterations()
 		s.mu.Lock()
 		var followupFiles []model.ZAIFile
+		redirected := turn != nil && len(turn.pending) > 0
 		if i >= limit && (turn == nil || len(turn.pending) == 0) {
 			if turn != nil {
 				turn.accepting = false
@@ -611,9 +623,13 @@ func (s *AgentSession) runStreamWithFiles(ctx context.Context, senderID, userTex
 			break
 		}
 		if turn != nil {
-			if len(turn.pending) > 0 {
-				researchRounds, stalledRounds = 0, 0
+			if redirected {
+				i = 0
+				researchRounds, stalledRounds, consecutiveErrs, unparsedRetries = 0, 0, 0, 0
 				clear(seenResults)
+				if delivered, ok := ctx.Value(telegramDeliveryKey{}).(map[string]string); ok {
+					clear(delivered)
+				}
 			}
 			for _, input := range turn.pending {
 				s.history = append(s.history, model.Message{Role: "user", Content: timestampedMessage("[Follow-up received during this task. Apply this new instruction now and retain earlier requirements unless changed.]\n" + input.text)})
@@ -639,9 +655,12 @@ func (s *AgentSession) runStreamWithFiles(ctx context.Context, senderID, userTex
 		}
 		sendCtx, sendCancel := context.WithTimeout(requestCtx, 45*time.Second)
 		if turn != nil {
-			turn.modelCancel = sendCancel
+			turn.workCancel = sendCancel
 		}
 		s.mu.Unlock()
+		if redirected && onChunk != nil {
+			onChunk(telegramTaskSteered)
+		}
 		for _, file := range followupFiles {
 			s.client.AttachZAIFile(file)
 		}
@@ -670,12 +689,15 @@ func (s *AgentSession) runStreamWithFiles(ctx context.Context, senderID, userTex
 		s.mu.Lock()
 		steered := turn != nil && len(turn.pending) > 0
 		if turn != nil {
-			turn.modelCancel = nil
+			turn.workCancel = nil
 		}
 		s.mu.Unlock()
 		if steered && ctx.Err() == nil {
 			i-- // Discard the outdated model response, including its tool calls.
 			continue
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return "", ctx.Err()
 		}
 		if err != nil {
 			if errors.Is(sendCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
@@ -691,9 +713,6 @@ func (s *AgentSession) runStreamWithFiles(ctx context.Context, senderID, userTex
 					onChunk(msg)
 				}
 				return msg, nil
-			}
-			if errors.Is(ctx.Err(), context.Canceled) {
-				return "", ctx.Err()
 			}
 			return "", fmt.Errorf("model: %w", err)
 		}
@@ -726,6 +745,10 @@ func (s *AgentSession) runStreamWithFiles(ctx context.Context, senderID, userTex
 		if len(toolCalls) == 0 {
 			finalReply := cleanReply(reply)
 			s.mu.Lock()
+			if err := ctx.Err(); err != nil {
+				s.mu.Unlock()
+				return "", err
+			}
 			if turn != nil && len(turn.pending) > 0 {
 				s.mu.Unlock()
 				i--
@@ -745,16 +768,32 @@ func (s *AgentSession) runStreamWithFiles(ctx context.Context, senderID, userTex
 
 		// Record the model's tool-call message (raw, so the JSON block stays in history).
 		s.mu.Lock()
+		if turn != nil && len(turn.pending) > 0 {
+			s.mu.Unlock()
+			i--
+			continue
+		}
+		batchCtx, stopBatch := context.WithCancel(ctx)
+		if turn != nil {
+			turn.workCancel = stopBatch
+		}
 		s.history = append(s.history, model.Message{Role: "assistant", Content: reply, ReasoningDetails: replyMsg.ReasoningDetails})
 		s.mu.Unlock()
 
-		results := s.executeBatch(ctx, senderID, toolCalls, onChunk)
+		results := s.executeBatch(batchCtx, senderID, toolCalls, onChunk)
+		stopBatch()
 
 		// Send ALL results back to the model in one user-role message.
 		resultMsg := model.BuildToolResultsMessage(results)
 		s.mu.Lock()
+		if turn != nil {
+			turn.workCancel = nil
+		}
 		s.history = append(s.history, model.Message{Role: "user", Content: resultMsg})
 		s.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		if s.hasPendingFollowups() {
 			continue
 		}
@@ -1038,52 +1077,44 @@ func sanitizeToolName(n string) string {
 	}, n)
 }
 
-// executeToolSafely wraps a tool invocation with panic recovery and an
-// enforced wall-clock timeout. If the tool's Execute panics or blocks past
-// its Timeout, we return an "Error:" string instead of crashing the agent.
-//
-// IMPORTANT: on timeout we return while the tool goroutine is still running
-// (it is orphaned, not cancelled — ToolDef has no ctx hook today). The done
-// channel is buffered so the orphan's send never blocks, but the goroutine
-// itself keeps executing. Tool implementations MUST NOT mutate AgentSession
-// state (s.mu-guarded fields, history, caches) from background work that may
-// outlive Execute's return; do all session writes synchronously before
-// returning the result string. Long-running tools that need cancellation
-// should poll a tool-owned context, not session state.
-func (s *AgentSession) executeToolSafely(def *tools.ToolDef, args map[string]any, senderID string) (out string) {
+// Legacy tools cannot stop in flight. Keep their existing timeout behavior.
+func (s *AgentSession) executeToolSafely(ctx context.Context, def *tools.ToolDef, args map[string]any, senderID string) (out string) {
 	timeout := def.Timeout
 	if timeout == 0 {
 		timeout = defaultToolTimeout
 	}
-	// Negative timeout = no enforced cap; tool runs synchronously (no goroutine
-	// overhead). Useful for tools that intentionally block, like zai_research.
-	if timeout < 0 {
+	invoke := func() (result string) {
 		defer func() {
 			if r := recover(); r != nil {
 				log.Printf("[TOOL-PANIC] %s: %v", def.Name, r)
-				out = fmt.Sprintf("Error: tool panicked: %v", r)
+				result = fmt.Sprintf("Error: tool panicked: %v", r)
 			}
 		}()
+		if def.ExecuteCancellable != nil {
+			return def.ExecuteCancellable(ctx, args, senderID)
+		}
 		if def.ExecuteWithContext != nil {
 			return def.ExecuteWithContext(args, senderID)
 		}
 		return def.Execute(args)
 	}
-
-	done := make(chan string, 1) // buffered so the orphan goroutine can exit
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Printf("[TOOL-PANIC] %s: %v", def.Name, r)
-				done <- fmt.Sprintf("Error: tool panicked: %v", r)
-			}
-		}()
-		if def.ExecuteWithContext != nil {
-			done <- def.ExecuteWithContext(args, senderID)
-		} else {
-			done <- def.Execute(args)
+	if def.ExecuteCancellable != nil {
+		if timeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, timeout)
+			defer cancel()
 		}
-	}()
+		if err := ctx.Err(); err != nil {
+			return "Error: tool canceled before execution."
+		}
+		return invoke()
+	}
+	if timeout < 0 {
+		return invoke()
+	}
+
+	done := make(chan string, 1)
+	go func() { done <- invoke() }()
 
 	t := time.NewTimer(timeout)
 	defer t.Stop()
@@ -1096,7 +1127,7 @@ func (s *AgentSession) executeToolSafely(def *tools.ToolDef, args map[string]any
 	}
 }
 
-func (s *AgentSession) executeTool(name, argsJSON, senderID string) string {
+func (s *AgentSession) executeTool(ctx context.Context, name, argsJSON, senderID string) string {
 	t, ok := s.registry.Get(name)
 	if !ok {
 		return fmt.Sprintf("Error: unknown tool %q. Available: %s", name, strings.Join(s.registry.Names(), ", "))
@@ -1136,7 +1167,7 @@ func (s *AgentSession) executeTool(name, argsJSON, senderID string) string {
 	}
 
 	start := time.Now()
-	result := s.executeToolSafely(t, args, senderID)
+	result := s.executeToolSafely(ctx, t, args, senderID)
 	duration := time.Since(start)
 
 	// Handle the __DEEPWORK:__ sentinel.

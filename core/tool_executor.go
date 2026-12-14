@@ -17,6 +17,8 @@ var parallelReadTools = map[string]bool{
 	"read_file": true, "read_tool_output": true, "grep_file": true,
 	"list_dir": true, "search_files": true, "system_info": true,
 	"process_list": true, "datetime": true, "web_fetch": true, "web_search": true, "tavily_search": true,
+	"git_diff": true, "git_log": true, "git_show": true, "git_branch_list": true,
+	"json_query": true, "dns_lookup": true, "arxiv_search": true, "hackernews_top": true,
 }
 
 func (s *AgentSession) executeBatch(ctx context.Context, senderID string, calls []model.ToolCall, onChunk func(string)) []model.ToolResult {
@@ -125,13 +127,18 @@ func (s *AgentSession) executeBatch(ctx context.Context, senderID string, calls 
 				previous, repeated = prior, true
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			fail("not executed: " + err.Error())
+			emit(fmt.Sprintf("__TOOL_RESULT:%s\x1f%s\x1ferr__\n", c.ID, label))
+			return
+		}
 		if repeated {
 			result = "This request already delivered a Telegram response to that chat. Do not send another."
 			if previous != "" {
 				result += " " + previous
 			}
 		} else {
-			result = s.executeTool(c.Name, c.ArgsJSON, senderID)
+			result = s.executeTool(ctx, c.Name, c.ArgsJSON, senderID)
 		}
 		failed := isToolError(result)
 		if !repeated && !failed && deliveries != nil && isTGSendTool(c.Name) {

@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,7 +20,7 @@ var WebFetch = &ToolDef{
 	Args: []ToolArg{
 		{Name: "url", Type: ArgString, Description: "The full URL to fetch", Required: true},
 	},
-	Execute: func(args map[string]any) string {
+	ExecuteCancellable: func(ctx context.Context, args map[string]any, _ string) string {
 		rawURL := String(args, "url")
 		if rawURL == "" {
 			return "Error: url is required"
@@ -31,7 +32,7 @@ var WebFetch = &ToolDef{
 			return fmt.Sprintf("Error: %v", err)
 		}
 		client := &http.Client{Timeout: 20 * time.Second}
-		req, err := http.NewRequest("GET", rawURL, nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", rawURL, nil)
 		if err != nil {
 			return fmt.Sprintf("Error building request: %v", err)
 		}
@@ -59,14 +60,14 @@ var WebSearch = &ToolDef{
 	Args: []ToolArg{
 		{Name: "query", Type: ArgString, Description: "Search query string", Required: true},
 	},
-	Execute: func(args map[string]any) string {
+	ExecuteCancellable: func(ctx context.Context, args map[string]any, _ string) string {
 		query := strings.TrimSpace(String(args, "query"))
 		if query == "" {
 			return "Error: query is required"
 		}
 
 		if key := strings.TrimSpace(os.Getenv("TAVILY_API_KEY")); key != "" {
-			return searchTavily(query, key)
+			return searchTavily(ctx, query, key)
 		}
 
 		apiURL := fmt.Sprintf(
@@ -75,7 +76,7 @@ var WebSearch = &ToolDef{
 		)
 
 		client := &http.Client{Timeout: 15 * time.Second}
-		req, _ := http.NewRequest("GET", apiURL, nil)
+		req, _ := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
 		req.Header.Set("User-Agent", "ApexClaw/1.0")
 		resp, err := client.Do(req)
 		if err != nil {

@@ -2,9 +2,18 @@ package core
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 
 	"apexclaw/model"
+)
+
+var errTelegramTaskCanceled = errors.New("Telegram task canceled")
+
+const (
+	telegramTaskStarted = "__TASK_STARTED__"
+	telegramTaskSteered = "__TASK_STEERED__"
 )
 
 type followupInput struct {
@@ -15,11 +24,13 @@ type followupInput struct {
 // Protected by AgentSession.mu. The original turn owns history and tool
 // execution; later messages change its input rather than starting another actor.
 type activeTurn struct {
-	accepting   bool
-	senderID    string
-	pending     []followupInput
-	modelCancel context.CancelFunc
-	done        chan struct{}
+	accepting  bool
+	canceled   bool
+	senderID   string
+	pending    []followupInput
+	workCancel context.CancelFunc
+	cancel     context.CancelCauseFunc
+	done       chan struct{}
 }
 
 func (s *AgentSession) RunStreamWithFiles(ctx context.Context, senderID, text string, files []model.ZAIFile, onChunk func(string)) (string, error) {
@@ -29,8 +40,6 @@ func (s *AgentSession) RunStreamWithFiles(ctx context.Context, senderID, text st
 	return s.runTelegramTurn(ctx, senderID, text, files, onChunk, func(string) bool { return true })
 }
 
-// Normal Telegram messages are separate requests. Only a reply to the active
-// request's source message, or an explicitly labeled follow-up, changes it.
 func (s *AgentSession) runTelegramInput(ctx context.Context, senderID, text string, files []model.ZAIFile, onChunk func(string)) (string, error) {
 	input := getTelegramContext(senderID)
 	return s.runTelegramTurn(ctx, senderID, text, files, onChunk, func(activeID string) bool {
@@ -42,13 +51,17 @@ func telegramFollowsActive(input map[string]any, activeID string) bool {
 	if input["explicit_followup"] == true {
 		return true
 	}
-	reply, ok := input["reply_id"].(int64)
-	if !ok || reply <= 0 {
-		return false
-	}
 	source := getTelegramContext(activeID)
 	peer, ok := input["telegram_peer_id"].(int64)
-	return ok && peer != 0 && source["telegram_peer_id"] == peer && source["msg_id"] == reply
+	if !ok || peer == 0 || source["telegram_peer_id"] != peer || input["topic_id"] != source["topic_id"] {
+		return false
+	}
+	// In a direct chat, the next message continues the current task.
+	if input["is_private_chat"] == true {
+		return true
+	}
+	reply, _ := input["reply_id"].(int64)
+	return reply > 0 && (source["msg_id"] == reply || input["reply_to_apexclaw"] == true)
 }
 
 // Guest queries need a fast inline response only when they own a new turn.
@@ -67,9 +80,23 @@ func (s *AgentSession) joinTelegramInput(senderID, text string) (<-chan struct{}
 
 func (t *activeTurn) merge(text string, files []model.ZAIFile) {
 	t.pending = append(t.pending, followupInput{text: text, files: append([]model.ZAIFile(nil), files...)})
-	if t.modelCancel != nil {
-		t.modelCancel()
+	if t.workCancel != nil {
+		t.workCancel()
 	}
+}
+
+// Once cancellation is accepted, new input must start a fresh turn.
+func (s *AgentSession) cancelTelegramTurn(requestID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	turn := s.activeTurn
+	if turn == nil || !turn.accepting || (requestID != "" && turn.senderID != requestID) {
+		return false
+	}
+	turn.accepting = false
+	turn.canceled = true
+	turn.cancel(errTelegramTaskCanceled)
+	return true
 }
 
 func hasTelegramFollowupPrefix(text string) bool {
@@ -79,57 +106,72 @@ func hasTelegramFollowupPrefix(text string) bool {
 
 func (s *AgentSession) runTelegramTurn(ctx context.Context, senderID, text string, files []model.ZAIFile, onChunk func(string), canJoin func(string) bool) (string, error) {
 	ctx = withTelegramDeliveries(ctx)
-	for {
-		if err := ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	turn := s.activeTurn
+	if turn != nil && turn.accepting && canJoin(turn.senderID) {
+		turn.merge(text, files)
+		s.mu.Unlock()
+		if onChunk != nil {
+			onChunk("__FOLLOWUP__\n")
+		}
+		// The caller owns any temporary files used by the active turn.
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-turn.done:
+			return "", nil
+		}
+	}
+	if !s.turnMu.TryLock() {
+		s.mu.Unlock()
+		if err := s.turnMu.Acquire(ctx, func(position int) {
+			if onChunk != nil {
+				onChunk(fmt.Sprintf("__QUEUED:%d__\n", position))
+			}
+		}); err != nil {
+			if errors.Is(err, ErrQueueCleared) {
+				return "Removed from the queue.", nil
+			}
 			return "", err
 		}
 		s.mu.Lock()
-		turn := s.activeTurn
-		if turn != nil {
-			joined := turn.accepting && canJoin(turn.senderID)
-			if joined {
-				turn.merge(text, files)
+	}
+	turnCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	turn = &activeTurn{accepting: true, senderID: senderID, cancel: cancel, done: make(chan struct{})}
+	s.activeTurn = turn
+	s.mu.Unlock()
+	if onChunk != nil {
+		onChunk(telegramTaskStarted)
+	}
+	for {
+		result, err := s.runStreamWithFiles(turnCtx, senderID, text, files, onChunk, turn)
+		s.mu.Lock()
+		// Consume input that arrived during finalization before releasing the
+		// conversation to the next queued request.
+		if turnCtx.Err() == nil && len(turn.pending) > 0 {
+			text, files = "", nil
+			for _, input := range turn.pending {
+				text += "\n[Follow-up]\n" + input.text
+				files = append(files, input.files...)
 			}
+			turn.pending = nil
 			s.mu.Unlock()
-			if joined && onChunk != nil {
-				onChunk("__FOLLOWUP__\n")
-			}
-			// Keep temporary attachments and Telegram context alive until the
-			// original task finishes. Only its owner delivers an answer or error.
-			select {
-			case <-ctx.Done():
-				return "", ctx.Err()
-			case <-turn.done:
-			}
-			if joined {
-				return "", nil
-			}
 			continue
 		}
-		turn = &activeTurn{accepting: true, senderID: senderID, done: make(chan struct{})}
-		s.activeTurn = turn
+		turn.accepting = false
+		s.activeTurn = nil
+		close(turn.done)
+		s.turnMu.Unlock()
+		cause := context.Cause(turnCtx)
 		s.mu.Unlock()
-		for {
-			result, err := s.runStreamWithFiles(ctx, senderID, text, files, onChunk, turn)
-			s.mu.Lock()
-			// A follow-up can race with an error/step-limit summary. Never
-			// silently drop input that joined before finalization.
-			if err == nil && ctx.Err() == nil && len(turn.pending) > 0 {
-				text, files = "", nil
-				for _, input := range turn.pending {
-					text += "\n[Follow-up]\n" + input.text
-					files = append(files, input.files...)
-				}
-				turn.pending = nil
-				s.mu.Unlock()
-				continue
-			}
-			turn.accepting = false
-			s.activeTurn = nil
-			close(turn.done)
-			s.mu.Unlock()
-			return result, err
+		if cause == errTelegramTaskCanceled {
+			return "", cause
 		}
+		return result, err
 	}
 }
 

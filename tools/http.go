@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -31,7 +32,7 @@ var HTTPRequest = &ToolDef{
 		{Name: "auth_pass", Type: ArgString, Description: "Basic auth password"},
 		{Name: "max_response_bytes", Type: ArgInt, Description: "Maximum response bytes to read (default 65536, max 1048576)"},
 	},
-	Execute: func(args map[string]any) string {
+	ExecuteCancellable: func(ctx context.Context, args map[string]any, _ string) string {
 		rawURL := String(args, "url")
 		if rawURL == "" {
 			return "Error: url is required"
@@ -73,7 +74,7 @@ var HTTPRequest = &ToolDef{
 			bodyReader = bytes.NewBufferString(body)
 		}
 
-		req, err := http.NewRequest(method, rawURL, bodyReader)
+		req, err := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
 		if err != nil {
 			return fmt.Sprintf("Error building request: %v", err)
 		}

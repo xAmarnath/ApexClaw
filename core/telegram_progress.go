@@ -6,10 +6,13 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/xAmarnath/gogram/telegram"
 )
 
 // Tool activity labels
@@ -434,7 +437,7 @@ func commandActivity(cmd string) string {
 
 const (
 	telegramProgressInterval  = 4 * time.Second
-	telegramHeartbeatInterval = 30 * time.Second
+	telegramHeartbeatInterval = 20 * time.Second
 )
 
 type telegramProgressStep struct {
@@ -448,6 +451,9 @@ type telegramProgress struct {
 	mu                                  sync.Mutex
 	timer                               *time.Timer
 	closed, shown                       bool
+	live                                bool
+	stage                               string
+	stageAt                             time.Time
 	ackAt, earliest                     time.Time
 	startedAt, scheduledAt, heartbeatAt time.Time
 	heartbeatInterval                   time.Duration
@@ -469,6 +475,24 @@ func (p *telegramProgress) startAfter(delay time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.ackAt = time.Now().Add(delay)
+	p.schedule()
+}
+
+func (p *telegramProgress) startTask() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.live = true
+	p.startedAt = time.Now()
+	p.ackAt = time.Now().Add(2 * time.Second)
+	p.schedule()
+}
+
+func (p *telegramProgress) redirect() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.running = nil
+	clear(p.shownLabels)
+	p.stage, p.stageAt = "Applying your follow-up...", time.Now()
 	p.schedule()
 }
 
@@ -511,8 +535,12 @@ func (p *telegramProgress) observe(chunk string) {
 		p.running = append(p.running, telegramProgressStep{id: id, label: label, phase: phase, since: time.Now()})
 	} else {
 		p.running = slices.DeleteFunc(p.running, func(step telegramProgressStep) bool { return step.id == id })
-		if len(p.running) == 0 && !p.shown {
-			p.heartbeatAt = time.Time{}
+		if len(p.running) == 0 {
+			if !p.shown {
+				p.heartbeatAt = time.Time{}
+			} else if p.live && p.stage == "" {
+				p.stage, p.stageAt = "Thinking through the results...", time.Now()
+			}
 		}
 	}
 	p.schedule()
@@ -560,6 +588,9 @@ func telegramProgressPhase(label string) string {
 }
 
 func (p *telegramProgress) next() (telegramProgressStep, time.Time) {
+	if p.stage != "" {
+		return telegramProgressStep{label: p.stage}, maxTime(p.earliest, p.stageAt)
+	}
 	for _, step := range p.running {
 		if step.phase == "" || p.shownLabels[step.label] || (step.phase == "inspect" && len(p.shownLabels) > 0) {
 			continue
@@ -633,6 +664,9 @@ func (p *telegramProgress) flush() {
 		return
 	}
 	p.shown = true
+	if step.label == p.stage {
+		p.stage = ""
+	}
 	if step.phase != "" {
 		p.shownLabels[step.label] = true
 	}
@@ -647,4 +681,68 @@ func (p *telegramProgress) finish() {
 	if p.timer != nil {
 		p.timer.Stop()
 	}
+}
+
+const telegramCanceledText = "Task canceled."
+
+type telegramTaskControl struct {
+	session          *AgentSession
+	requestID, owner string
+	chatID           int64
+}
+
+func (b *TelegramBot) cancelTelegramTask(c *telegram.CallbackQuery, userID, token string) {
+	value, ok := b.activeTasks.Load(token)
+	if ok {
+		task := value.(telegramTaskControl)
+		// Group and channel peers have a marked ID and a raw chat ID.
+		peer := (&telegram.NewMessage{Message: &telegram.MessageObj{PeerID: c.Peer}}).ChannelID()
+		if task.owner != userID || (task.chatID != peer && task.chatID != c.ChatID) {
+			c.Answer("Only the person who started this task can cancel it.")
+			return
+		}
+		if task.session.cancelTelegramTurn(task.requestID) {
+			c.Answer("Canceling task...")
+			return
+		}
+	}
+	c.Answer("This task is no longer running.")
+}
+
+func (b *TelegramBot) handleCancel(m *telegram.NewMessage) error {
+	user := strconv.FormatInt(m.SenderID(), 10)
+	if !IsSudo(user) {
+		return nil
+	}
+	session := tryGetAgentSession(telegramMessageSessionKey(user, m))
+	result := "No active task in this conversation."
+	if session != nil && session.cancelTelegramTurn("") {
+		result = "Canceling the active task..."
+	}
+	_, err := m.Reply(result)
+	return err
+}
+
+func telegramTaskStatus(s *AgentSession) string {
+	if s == nil {
+		return "Ready"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	turn := s.activeTurn
+	status := "Ready"
+	switch {
+	case turn != nil && turn.canceled:
+		status = "Canceling the current task"
+	case turn != nil && !turn.accepting:
+		status = "Finishing the current task"
+	case turn != nil && len(turn.pending) > 0:
+		status = "Working. Follow-up received."
+	case turn != nil:
+		status = "Working"
+	}
+	if _, queued := s.turnMu.State(); queued > 0 {
+		status += fmt.Sprintf(". %d queued", queued)
+	}
+	return status
 }

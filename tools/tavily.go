@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,7 +17,7 @@ var TavilySearch = &ToolDef{
 	Description: "Search the public web with Tavily and return source links and excerpts. Use for online research or current facts.",
 	Timeout:     12 * time.Second,
 	Args:        []ToolArg{{Name: "query", Type: ArgString, Description: "Search query", Required: true}},
-	Execute: func(args map[string]any) string {
+	ExecuteCancellable: func(ctx context.Context, args map[string]any, _ string) string {
 		query := strings.TrimSpace(String(args, "query"))
 		if query == "" {
 			return "Error: query is required."
@@ -25,18 +26,18 @@ var TavilySearch = &ToolDef{
 		if key == "" {
 			return "Error: Tavily is not configured."
 		}
-		return searchTavily(query, key)
+		return searchTavily(ctx, query, key)
 	},
 }
 
-func searchTavily(query, key string) string {
+func searchTavily(ctx context.Context, query, key string) string {
 	payload, err := json.Marshal(map[string]any{
 		"query": query, "search_depth": "basic", "max_results": 5,
 	})
 	if err != nil {
 		return "Error: could not encode web search query."
 	}
-	req, err := http.NewRequest(http.MethodPost, "https://api.tavily.com/search", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.tavily.com/search", bytes.NewReader(payload))
 	if err != nil {
 		return "Error: could not create the Tavily search request."
 	}

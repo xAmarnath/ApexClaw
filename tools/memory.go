@@ -22,6 +22,11 @@ func memoryPath(sender string) (string, error) {
 	if GetTelegramContextFn != nil {
 		if ctx := GetTelegramContextFn(sender); ctx != nil {
 			if chat, ok := ctx["telegram_id"].(int64); ok {
+				// Telegram request IDs include message IDs; the stored notes belong to
+				// the requester and chat across requests.
+				if user, ok := ctx["sender_id"].(string); ok && user != "" {
+					sender = user
+				}
 				sender += "/telegram/" + strconv.FormatInt(chat, 10)
 			}
 		}

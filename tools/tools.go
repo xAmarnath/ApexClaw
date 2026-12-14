@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -51,6 +52,8 @@ type ToolDef struct {
 	Execute func(args map[string]any) string
 	// ExecuteWithContext receives the sender/user ID for context-aware tools.
 	ExecuteWithContext func(args map[string]any, senderID string) string
+	// ExecuteCancellable must return after the supplied context is canceled.
+	ExecuteCancellable func(ctx context.Context, args map[string]any, senderID string) string
 }
 
 // Registry is the global tool table. All registered tools are appended to

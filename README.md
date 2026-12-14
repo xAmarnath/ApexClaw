@@ -48,6 +48,8 @@ ApexClaw supports Z.ai, NVIDIA, OpenRouter, Groq, and CodeBuddy. Choose the prov
 
 To transcribe Telegram voice notes, install `ffmpeg` and set `GOOGLE_SPEECH_API_KEY` in `.env`.
 
+While a task is running, send a follow-up in a direct chat or reply to ApexClaw in the same group topic. ApexClaw pauses the previous work, applies your new instructions, and keeps the conversation context. Long tasks show a progress message with a **Cancel task** button. Use `/cancel` to stop the current conversation's task, `/status` to check it, or `/parallel` to start a separate task.
+
 ### WhatsApp
 
 Set `WA_OWNER_ID` in `.env`, start ApexClaw, and scan the QR code displayed in the terminal from WhatsApp’s Linked Devices screen. The session is stored in `wasession.db`.
@@ -57,6 +59,8 @@ Set `WA_OWNER_ID` in `.env`, start ApexClaw, and scan the QR code displayed in t
 To run the [sandbox Compose configuration](deploy/compose.sandbox.yaml), use a Linux host with rootless Docker and Docker Compose. Copy [`deploy/.env.sandbox.example`](deploy/.env.sandbox.example) to `deploy/.env.sandbox`, fill in your bot settings, then run `sh deploy/start-sandbox.sh` as your unprivileged Docker user.
 
 ## Built-in tools
+
+ApexClaw batches independent reads and searches, and checks for installed dependencies before reinstalling anything. Verified dependency versions can be saved as project and environment notes for later requests.
 
 The registry in [`tools/tools.go`](tools/tools.go) defines the tool list. Some tools require a connected account, provider credentials, or a local executable. Set `TAVILY_API_KEY` for `tavily_search`.
 
